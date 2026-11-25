@@ -39,6 +39,7 @@ Controls (9 per bird, each in [-1, 1]):
 """
 import math
 import torch
+import torch.nn.functional as tnf
 
 RHO = 1.225
 G = 9.81
@@ -232,11 +233,14 @@ class BirdEnv:
             ring_radius = 2 * self.RING_MIN_R
         self.n = num_envs
         self.dev = device
-        self.static_masks = torch.device(device).type == "cuda"
+        self.static_masks = torch.device(device).type in ("cuda", "mps")
         self._ring_radius = ring_radius
         f = dict(device=device, dtype=torch.float32)
         self.f = f
         self._ring_radius_tensor = torch.tensor(ring_radius, **f)
+        self._eye3 = torch.eye(3, **f)
+        self._env_idx = torch.arange(num_envs, device=device)
+        self._soar_pad = torch.zeros(num_envs, 7, **f)
         self.I = torch.tensor(self.INERTIA, **f)
         lo = [self.FLAP[0], self.SWEEP[0], self.TWIST[0]] * 2 + [self.TAIL_PITCH[0], self.TAIL_TILT[0], self.TAIL_SPREAD[0]]
         hi = [self.FLAP[1], self.SWEEP[1], self.TWIST[1]] * 2 + [self.TAIL_PITCH[1], self.TAIL_TILT[1], self.TAIL_SPREAD[1]]
@@ -556,11 +560,10 @@ class BirdEnv:
                 rel = torch.cat([self.therm[..., :2] - self.pos[:, None, :2],
                                  torch.zeros_like(self.therm[..., :1])], -1)                     # [n, K, 3]
                 near = rel[..., :2].norm(dim=-1).argmin(-1)
-                idx = torch.arange(self.n, device=self.dev)
-                to_th = mv(Rt, rel[idx, near])
-                parts += [wind_b / 10, (to_th / 50).clamp(-3, 3), self.therm[idx, near, 2:3] / 5]
+                to_th = mv(Rt, rel[self._env_idx, near])
+                parts += [wind_b / 10, (to_th / 50).clamp(-3, 3), self.therm[self._env_idx, near, 2:3] / 5]
             else:
-                parts.append(torch.zeros(self.n, 7, **self.f))
+                parts.append(self._soar_pad)
         return torch.cat(parts, -1)
 
     # ------------------------------------------------------------------ physics
@@ -702,11 +705,10 @@ class BirdEnv:
 
         def jac(rp, lev):                                                   # [n, points, 3, 12]
             k = lev.shape[3]
-            Jw = torch.zeros(n, 2, k, 3, 6, **self.f)
-            Jw[:, 0, :, :, 0:3] = lev[:, 0].permute(0, 2, 3, 1)
-            Jw[:, 1, :, :, 3:6] = lev[:, 1].permute(0, 2, 3, 1)
-            eye = torch.eye(3, **self.f).expand(n, 2 * k, 3, 3)
-            return torch.cat([eye, -skew(rp), Jw.reshape(n, 2 * k, 3, 6)], -1)
+            Jw = torch.cat([tnf.pad(lev[:, 0].permute(0, 2, 3, 1), (0, 3)),
+                            tnf.pad(lev[:, 1].permute(0, 2, 3, 1), (3, 0))], 1)
+            eye = self._eye3.expand(n, 2 * k, 3, 3)
+            return torch.cat([eye, -skew(rp), Jw], -1)
 
         Jm = jac(r_m, lev_m)
         Ja = jac(r_air[:, :P], lev_a)

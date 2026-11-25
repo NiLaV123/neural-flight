@@ -5,11 +5,14 @@ Fly a trained policy and write an interactive 3D replay (replay.html).
 """
 import argparse
 import json
+from pathlib import Path
 
 import torch
 
 from bird_env import SPECIES_INFO, BirdEnv
 from train import ActorCritic, env_config
+
+ROOT = Path(__file__).resolve().parent
 
 
 def main():
@@ -20,6 +23,10 @@ def main():
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--out", default="replay.html")
     args = p.parse_args()
+    if args.birds < 1:
+        p.error("--birds must be at least 1")
+    if args.seconds <= 0:
+        p.error("--seconds must be positive")
 
     torch.manual_seed(args.seed)
     ck = torch.load(args.ckpt, map_location="cpu")
@@ -70,9 +77,11 @@ def main():
                 colors=list(env.COLORS), tail_area=list(env.TAIL_AREA), wing_momentum=env.wing_dynamics,
                 physics=env.physics, energy_budget=env.energy_budget, soaring=env.soaring,
                 z0=env.Z0, thermal_top=env.THERMAL_TOP)
-    html = open("viewer_template.html", encoding="utf-8").read().replace("__DATA__", json.dumps(dict(meta=meta, birds=birds)))
-    with open(args.out, "w", encoding="utf-8") as f:
-        f.write(html)
+    template = (ROOT / "viewer_template.html").read_text(encoding="utf-8")
+    html = template.replace("__DATA__", json.dumps(dict(meta=meta, birds=birds)))
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(html, encoding="utf-8")
     print("wrote", args.out)
 
 

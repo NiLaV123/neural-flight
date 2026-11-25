@@ -71,9 +71,9 @@ class ActorCritic(nn.Module):
     def dist(self, obs):
         x = self.norm(obs)
         mu = self.actor(x)
-        # CUDA distribution checks read scalar results on the host. Check the PPO objective instead.
+        # GPU distribution checks read scalar results on the host. Check the PPO objective instead.
         dist = torch.distributions.Normal(mu, self.log_std.exp().expand_as(mu),
-                                          validate_args=False if obs.is_cuda else None)
+                                          validate_args=False if obs.device.type in ("cuda", "mps") else None)
         return dist, self.critic(x).squeeze(-1)
 
     def value(self, obs):
@@ -143,6 +143,8 @@ def main():
             p.error(f"--{name.replace('_', '-')} must be at least 1")
     if args.lr is not None and (not math.isfinite(args.lr) or args.lr <= 0):
         p.error("--lr must be positive and finite")
+    if not math.isfinite(args.energy_cost) or args.energy_cost < 0:
+        p.error("--energy-cost must be finite and nonnegative")
     try:
         snaps = {int(x) for x in args.snapshots.split(",") if x.strip()}
     except ValueError:
@@ -179,7 +181,8 @@ def main():
         json.dump(dict(cfg, wing_dynamics=cfg["physics"] != "massless", envs=args.envs), fh, indent=2)
 
     def checkpoint(it):
-        return dict(model=ac.state_dict(), opt=opt.state_dict(), iter=it, ring_radius=env.ring_radius, **cfg)
+        return dict(model=ac.state_dict(), opt=opt.state_dict(), iter=it, ring_radius=env.ring_radius,
+                    best_rings=best_rings, **cfg)
 
     T, N = args.steps, args.envs
     buf = {k: torch.zeros(T, N, *s, device=dev) for k, s in
@@ -195,11 +198,19 @@ def main():
     effort = torch.empty(T, 2, device=dev)
     effort_totals = torch.zeros(2, device=dev)
     effort_count = 0
-    cuda = dev.type == "cuda"
-    terminal_obs = torch.empty_like(buf["obs"]) if cuda else None
-    truncated = torch.empty(T, N, dtype=torch.bool, device=dev) if cuda else None
+    async_gpu = dev.type in ("cuda", "mps")
+    terminal_obs = torch.empty_like(buf["obs"]) if async_gpu else None
+    truncated = torch.empty(T, N, dtype=torch.bool, device=dev) if async_gpu else None
     lr = opt.param_groups[0]["lr"]
     best_rings = -1.0
+    if ck is not None and (out / "best.pt").is_file():
+        best_rings = float(ck.get("best_rings", -1.0))
+        if best_rings < 0:
+            try:
+                best_ck = torch.load(out / "best.pt", map_location="cpu")
+                best_rings = float(best_ck.get("best_rings", -1.0))
+            except Exception:  # noqa: BLE001
+                pass
 
     last_it = start_it + args.iters - 1
     for it in range(start_it, last_it + 1):
@@ -212,7 +223,7 @@ def main():
                 rew, _, trunc, info = env.step(a)
                 done = info["done"]
                 ep_ret += rew; ep_len += 1
-                if cuda:
+                if async_gpu:
                     terminal_obs[t] = env.obs()
                     truncated[t] = trunc
                 elif trunc.any():
@@ -226,8 +237,8 @@ def main():
                 env.reset(done)
                 obs = env.obs()
             last_val = ac.value(obs)
-            # Batch time-limit bootstrapping before GAE to sync once per CUDA rollout.
-            if cuda and truncated.any():
+            # Batch time-limit bootstrapping before GAE to sync once per GPU rollout.
+            if async_gpu and truncated.any():
                 buf["rew"][truncated] += args.gamma * ac.value(terminal_obs[truncated])
             completed.masked_fill_(~buf["done"].bool().unsqueeze(-1), 0)
             episode_totals += completed.sum(dim=(0, 1))
@@ -300,7 +311,8 @@ def main():
                       flush=True)
                 if mr > 4 and env.ring_radius > env.RING_MIN_R:
                     env.ring_radius = max(env.RING_MIN_R, env.ring_radius * 0.95)
-                is_best = mr > best_rings and n > 50
+                min_best_episodes = 51 if N >= 512 else min(50, max(1, N // 10))
+                is_best = mr > best_rings and n >= min_best_episodes
                 if is_best:
                     best_rings = mr
                 episode_count.zero_()

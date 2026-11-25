@@ -36,7 +36,7 @@ PY = sys.executable
 LOG_RE = re.compile(
     r"it\s+(\d+)\s*\|\s*sps\s+([\d.]+)\s*\|\s*ep_ret\s+(-?[\d.]+)\s*\|\s*ep_len\s+([\d.]+)\s*\|\s*"
     r"rings/ep\s+([\d.]+)\s*\|\s*max\s+([\d.]+)\s*\|\s*ring_r\s+([\d.]+)\s*\|\s*std\s+([\d.]+)\s*\|\s*lr\s+([\d.e+-]+)"
-    r"(?:\s*\|\s*power\s+([\d.]+))?"
+    r"(?:\s*\|\s*power\s+([\d.]+)(?:\s*W)?(?:\s*\|\s*energy\s+([\d.]+))?)?"
 )
 NAME_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$")   # no leading dot: ".." would escape runs/
 
@@ -94,10 +94,11 @@ def parse_log(path):
     for line in text.splitlines():
         m = LOG_RE.search(line)
         if m:
-            it, sps, ret, ln, rings, mx, rr, std, lr, power = m.groups()
+            it, sps, ret, ln, rings, mx, rr, std, lr, power, energy = m.groups()
             pts.append(dict(it=int(it), sps=float(sps), ret=float(ret), len=float(ln), rings=float(rings),
                             max=float(mx), ring_r=float(rr), std=float(std), lr=float(lr),
-                            power=float(power) if power else None))
+                            power=float(power) if power is not None else None,
+                            energy=float(energy) if energy is not None else None))
     return pts
 
 
@@ -179,7 +180,9 @@ class Job:
                     os.killpg(self.proc.pid, signal.SIGINT)
             except (ProcessLookupError, OSError):
                 pass
-            threading.Timer(8, self._kill).start()
+            timer = threading.Timer(8, self._kill)
+            timer.daemon = True
+            timer.start()
 
     def _kill(self):
         if self.proc.poll() is None:
@@ -265,7 +268,10 @@ def start_training(body):
             raise ValueError("bad physics")
         cmd += ["--physics", physics]
         if physics != "massless" and str(body.get("energy_cost", "")).strip():
-            cmd += ["--energy-cost", str(float(body["energy_cost"]))]
+            energy_cost = float(body["energy_cost"])
+            if not math.isfinite(energy_cost) or energy_cost < 0:
+                raise ValueError("energy_cost must be nonnegative and finite")
+            cmd += ["--energy-cost", str(energy_cost)]
         if physics == "wings-v2":
             if body.get("energy_budget"):
                 cmd += ["--energy-budget"]
@@ -331,33 +337,35 @@ class LiveView:
             return dict(run=self.run if running else None, iter=(self.meta or {}).get("iter") if running else None)
 
     def _pump(self, proc):
-        for line in proc.stdout:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                self.errors.append(line)                        # warnings / tracebacks from live.py
-                continue
-            kind = msg.get("t")
-            with self.lock:
-                if proc is not self.proc:
-                    return
-                if kind == "meta":
-                    self.meta, self.meta_line = msg["meta"], line
-                elif kind == "wait":
-                    self.waiting = line
-                elif kind == "reset":
-                    self.reset, self.events, self.frames, self.dropped = msg, [], deque(), 0
-                elif kind == "f":
-                    if len(self.frames) >= self.MAX_FRAMES:
-                        self.frames.popleft(); self.dropped += 1
-                    self.frames.append(line)
-                elif kind in ("ring", "th", "end"):
-                    self.events.append(line)
-            self._broadcast(line)
-        proc.wait()
+        try:
+            for line in proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    self.errors.append(line)                        # warnings / tracebacks from live.py
+                    continue
+                kind = msg.get("t")
+                with self.lock:
+                    if proc is not self.proc:
+                        return
+                    if kind == "meta":
+                        self.meta, self.meta_line = msg["meta"], line
+                    elif kind == "wait":
+                        self.waiting = line
+                    elif kind == "reset":
+                        self.reset, self.events, self.frames, self.dropped = msg, [], deque(), 0
+                    elif kind == "f":
+                        if len(self.frames) >= self.MAX_FRAMES:
+                            self.frames.popleft(); self.dropped += 1
+                        self.frames.append(line)
+                    elif kind in ("ring", "th", "end"):
+                        self.events.append(line)
+                self._broadcast(line)
+        finally:
+            proc.wait()
         with self.lock:
             crashed = proc is self.proc
             if crashed:
@@ -456,7 +464,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, dict(run=name, points=parse_log(log_path(d))))
             if u.path == "/api/job":
                 jid = int(q.get("id", ["0"])[0])
-                job = next((j for j in JOBS if j.id == jid), None)
+                with LOCK:
+                    job = next((j for j in JOBS if j.id == jid), None)
                 return self._send(200, job.info(full=True)) if job else self._send(404, dict(error="no such job"))
             if u.path.startswith("/replays/"):
                 name = unquote(u.path[len("/replays/"):])
@@ -509,7 +518,9 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/replay":
                 return self._send(200, start_replay(body).info())
             if u.path == "/api/stop":
-                job = next((j for j in JOBS if j.id == int(body.get("id", 0))), None)
+                jid = int(body.get("id", 0))
+                with LOCK:
+                    job = next((j for j in JOBS if j.id == jid), None)
                 if job:
                     job.stop()
                 return self._send(200, dict(ok=True))
@@ -543,7 +554,9 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        for j in JOBS:
+        with LOCK:
+            jobs = list(JOBS)
+        for j in jobs:
             j.stop()
         LIVE.stop(quiet=True)
         srv.server_close()

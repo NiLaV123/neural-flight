@@ -56,9 +56,9 @@
 </div>
 <div class="joints"><h2>Controls (joint angles)</h2><div id="jbars"></div></div>
 <div class="ctrl">
-  <button id="play">Pause</button>
+  <button id="play" title="Play / Pause (Space)">Pause</button>
   <select id="bird"></select>
-  <select id="cam"><option value="chase">Chase cam</option><option value="side">Side cam</option><option value="orbit">Wide orbit</option></select>
+  <select id="cam" title="Camera mode (C) · drag to orbit · scroll to zoom · double-click or R to reset"><option value="chase">Chase cam</option><option value="side">Side cam</option><option value="orbit">Wide orbit</option><option value="fpv">First-person</option></select>
   <select id="rate"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select>
   <input type="range" id="scrub" min="0" max="1" value="0">
   <span class="note" id="liveNote" style="display:none">Flying the newest checkpoint in real time. The bird switches to each new checkpoint as training saves it.</span>
@@ -169,6 +169,13 @@ const trail = new THREE.Line(trailGeo, new THREE.LineBasicMaterial({ color: 0xff
 trail.frustumCulled = false; scene.add(trail);
 
 // ---------------------------------------------------------------- setup from meta
+function disposeObj(obj) {
+  if (!obj) return;
+  obj.traverse(c => {
+    if (c.geometry) c.geometry.dispose();
+    if (c.material) (Array.isArray(c.material) ? c.material : [c.material]).forEach(m => m.dispose());
+  });
+}
 function setMeta(meta) {
   const rebuild = !M || meta.species !== M.species || meta.half_span !== M.half_span || meta.ring_radius !== M.ring_radius;
   M = meta;
@@ -183,12 +190,20 @@ function setMeta(meta) {
   $('windRow').classList.toggle('on', !!M.soaring);
   $('powRow').classList.toggle('on', !!M.wing_momentum || !!M.physics && M.physics !== 'massless');
   if (rebuild) {
-    if (bird) scene.remove(bird);
-    if (shadow) scene.remove(shadow);
+    if (bird) { scene.remove(bird); disposeObj(bird); }
+    if (shadow) { scene.remove(shadow); disposeObj(shadow); }
+    if (ringGeo) ringGeo.dispose();
     bird = makeBird(); scene.add(bird);
     shadow = new THREE.Mesh(new THREE.CircleGeometry(0.6 * K, 20), new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.25 }));
     shadow.position.z = 0.05; scene.add(shadow);
     ringGeo = new THREE.TorusGeometry(M.ring_radius, 0.12 * Math.max(1, K * 0.8), 10, 48);
+    for (const o of ringMeshes) {
+      o.m.geometry = ringGeo;
+      const h = Math.max(0.1, o.r.p[2] - M.ring_radius);
+      o.pole.geometry.dispose();
+      o.pole.geometry = new THREE.CylinderGeometry(0.04, 0.04, h, 6);
+      o.pole.position.z = h / 2;
+    }
   }
 }
 
@@ -241,7 +256,7 @@ if (!LIVE) {
     } else if (msg.t === 'ring') {
       const last = B.rings[B.rings.length - 1]; if (last) last.t1 = msg.k;
       const r = { p: msg.p, n: msg.n, t0: msg.k, t1: null }; B.rings.push(r); addRingMesh(r);
-      if (B.rings.length > 40) { const old = ringMeshes.shift(); ringGroup.remove(old.m); ringGroup.remove(old.pole); B.rings.shift(); }
+      if (B.rings.length > 40) { const old = ringMeshes.shift(); ringGroup.remove(old.m); ringGroup.remove(old.pole); old.pole.geometry.dispose(); B.rings.shift(); }
     } else if (msg.t === 'th') B.thermals.push([msg.k, msg.th]);
     else if (msg.t === 'end') B.end = msg.why;
     else if (msg.t === 'stopped') wait(msg.text || 'Live view stopped.');
@@ -249,8 +264,42 @@ if (!LIVE) {
   es.onerror = () => wait('Live view disconnected. It reconnects automatically while the hub is running.');
 }
 
+// ---------------------------------------------------------------- camera controls & shortcuts
+let camYaw = 0, camPitch = 0, camZoom = 1, drag = null;
+renderer.domElement.addEventListener('pointerdown', e => {
+  if (e.button !== 0) return;
+  drag = { x: e.clientX, y: e.clientY };
+  renderer.domElement.setPointerCapture(e.pointerId);
+});
+addEventListener('pointermove', e => {
+  if (!drag) return;
+  camYaw -= (e.clientX - drag.x) * 0.006;
+  camPitch = Math.max(-1.1, Math.min(1.1, camPitch + (e.clientY - drag.y) * 0.006));
+  drag = { x: e.clientX, y: e.clientY };
+});
+addEventListener('pointerup', () => { drag = null; });
+renderer.domElement.addEventListener('wheel', e => {
+  e.preventDefault();
+  camZoom = Math.max(0.35, Math.min(4.0, camZoom * Math.exp(e.deltaY * 0.001)));
+}, { passive: false });
+function resetCam() { camYaw = 0; camPitch = 0; camZoom = 1; }
+renderer.domElement.addEventListener('dblclick', resetCam);
+$('cam').onchange = resetCam;
+addEventListener('keydown', e => {
+  if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT')) return;
+  if (e.code === 'Space' && !LIVE) { e.preventDefault(); $('play').click(); }
+  else if (e.key === 'c' || e.key === 'C') {
+    const sel = $('cam'); sel.selectedIndex = (sel.selectedIndex + 1) % sel.options.length; resetCam();
+  } else if (e.key === 'r' || e.key === 'R') resetCam();
+  else if (!LIVE && B && B.frames.length && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+    e.preventDefault();
+    const step = e.shiftKey ? Math.round(1 / M.dt) : (playing ? Math.round(1 / M.dt) : 1);
+    t = Math.max(0, Math.min(B.frames.length - 1, t + (e.key === 'ArrowRight' ? step : -step)));
+  }
+});
+
 // ---------------------------------------------------------------- render loop
-const camPos = new THREE.Vector3(), tmp = new THREE.Vector3();
+const camPos = new THREE.Vector3(), lookPos = new THREE.Vector3(), targetPos = new THREE.Vector3(), tmp = new THREE.Vector3(), fwd = new THREE.Vector3(), upVec = new THREE.Vector3();
 let last = performance.now();
 function frame(now) {
   const dtw = Math.max(0, Math.min(0.1, (now - last) / 1000)); last = now;   // first rAF stamp can precede `last`
@@ -261,6 +310,9 @@ function frame(now) {
   t = Math.min(Math.max(t, 0), N - 1);
   const k = LIVE ? B.base + N - 1 : Math.floor(t), f = B.frames[k - B.base];
   poseBird(f);
+  const gx = Math.floor(f[0] / 10) * 10, gy = Math.floor(f[1] / 10) * 10;
+  ground.position.set(gx, gy, 0);
+  grid.position.set(gx, gy, 0.02);
   // trail: the last TRAIL positions up to k
   const pos = trailGeo.attributes.position.array, k0 = Math.max(B.base, k - TRAIL + 1);
   for (let i = k0; i <= k; i++) { const g = B.frames[i - B.base]; pos.set([g[0], g[1], g[2]], (i - k0) * 3); }
@@ -304,14 +356,27 @@ function frame(now) {
   // camera
   const mode = $('cam').value;
   const vel = tmp.set(f[0] - fp[0], f[1] - fp[1], 0); if (vel.lengthSq() < 1e-6) vel.set(1, 0, 0); vel.normalize();
-  let target;
-  const cd = Math.max(0.6, K);
-  if (mode === 'chase') target = new THREE.Vector3(f[0] - vel.x * 5 * cd, f[1] - vel.y * 5 * cd, f[2] + 1.6 * cd);
-  else if (mode === 'side') target = new THREE.Vector3(f[0] - vel.y * 7 * cd, f[1] + vel.x * 7 * cd, f[2] + 0.8 * cd);
-  else { camAngle += dtw * 0.15; target = new THREE.Vector3(f[0] + 35 * Math.cos(camAngle), f[1] + 35 * Math.sin(camAngle), f[2] + 14); }
-  camPos.lerp(target, camPos.lengthSq() === 0 ? 1 : 0.08);
-  camera.position.copy(camPos);
-  camera.lookAt(f[0], f[1], f[2]);
+  const cd = Math.max(0.6, K) * camZoom;
+  if (mode === 'fpv') {
+    fwd.set(1, 0, 0).applyQuaternion(bird.quaternion);
+    upVec.set(0, 0, 1).applyQuaternion(bird.quaternion);
+    camPos.set(f[0], f[1], f[2]).addScaledVector(fwd, 0.28 * K).addScaledVector(upVec, 0.14 * K);
+    lookPos.copy(camPos).addScaledVector(fwd, 10);
+    camera.position.copy(camPos);
+    camera.lookAt(lookPos);
+  } else {
+    let baseAngle = Math.atan2(vel.y, vel.x);
+    let dist = 5 * cd, height = 1.6 * cd;
+    if (mode === 'side') { baseAngle -= Math.PI / 2; dist = 7 * cd; height = 0.8 * cd; }
+    else if (mode === 'orbit') { camAngle += dtw * 0.15; baseAngle = camAngle + Math.PI; dist = 35 * camZoom; height = 14 * camZoom; }
+    const a = baseAngle + camYaw;
+    const horiz = dist * Math.cos(camPitch);
+    targetPos.set(f[0] - Math.cos(a) * horiz, f[1] - Math.sin(a) * horiz,
+      Math.max(0.4, f[2] + height + dist * Math.sin(camPitch)));
+    camPos.lerp(targetPos, camPos.lengthSq() === 0 ? 1 : 0.1);
+    camera.position.copy(camPos);
+    camera.lookAt(f[0], f[1], f[2]);
+  }
   renderer.render(scene, camera);
 }
 function resize() { renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); }
