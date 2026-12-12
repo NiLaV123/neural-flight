@@ -8,6 +8,7 @@ start.bat runs this on every start, so a CPU-only PyTorch is replaced automatica
 Why it is needed: on Windows, a plain `pip install torch` gives a CPU-only build, and RTX 50-series
 cards (Blackwell, compute capability 12.x) only work with PyTorch built for CUDA 12.8 or newer.
 """
+import importlib.util
 import re
 import shutil
 import subprocess
@@ -121,6 +122,8 @@ def install(gpu):
 
 def main():
     ensure = "--ensure" in sys.argv
+    if not importlib.util.find_spec("PySide6"):
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "PySide6-Essentials>=6.7"])
     gpu = nvidia()
     if ensure:
         if gpu is None:

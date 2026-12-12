@@ -2,30 +2,30 @@
 
 A neural network that learns to fly a bird-like creature through rings. The bird is controlled one surface at a time (each wing's flap, sweep and twist, plus the tail's pitch, tilt and spread), and its flight is physically simulated: rigid-body momentum and rotation, with lift and drag on every wing segment. There is no scripted thrust; the bird has to discover flapping to stay up.
 
-- `bird_env.py`: batched PyTorch simulator, runs entirely on the GPU (Apple MPS or CUDA)
+- `bird_env.py`: batched simulator with native CPU, Metal and PyTorch backends
 - `train.py`: PPO training
-- `replay.py`: flies a trained policy and writes an interactive 3D replay page
-- `live.py`: flies the newest checkpoint of a run in real time (the hub's live view)
-- `hub.py`: a local dashboard that runs all of the above for you
+- `hub.py`: single-window desktop app using PySide6
+- `flight_view.py`: native 3D flight display
+- `jobs.py`: checkpoint discovery, training and recording jobs
+- `live.py` and `replay.py`: live simulation and recording
 
-## Quick start: the Hub
+## Quick start
+
+On macOS, double-click **Neural Flight.app** in this folder. Keep it alongside the source files. You can also launch from a terminal.
 
 ```bash
 ./start.sh        # macOS / Linux
-start.bat         # Windows (or double-click it)
+start.bat         # Windows
 ```
 
-The first time, this creates `.venv` and installs the requirements. It then opens the **Neural Flight Hub** at http://127.0.0.1:8765, where you can:
+The first launch creates a Python environment and downloads PyTorch, NumPy and Qt. Allow a few minutes. After setup the app works offline. It opens a live flight from the bundled checkpoints without a browser or local server.
 
-- **Train**: pick a bird species, the wing physics, and whether to add the energy budget and soaring. Then pick a preset (quick test, standard or long), or set the iterations, parallel birds, device and snapshots yourself. You can start from scratch or continue from any checkpoint.
-- **Live view**: while a run trains, its newest checkpoint flies in real time right in the hub, and the bird switches to each new checkpoint as it is saved. The live view starts with training, or you can press ▶ Start live view for any run.
-- **Watch it fly**: press ▶ Watch it fly, during or after training, to record the run's best checkpoint and play it in the page.
-- **Watch progress**: see live charts of rings per episode, return, ring radius and episode length, plus the current steps per second, for any run.
-- **Follow activity**: open the output of each running job, or stop a training run.
-- **Browse checkpoints**: every run in `checkpoints/` and `runs/<name>/`, each with Replay and Continue training buttons.
-- **Make replays**: fly a checkpoint and watch the recorded 3D replay right in the page. Replays are saved in `replays/`.
+- **Fly** to choose a run and checkpoint. Press **Watch flight** to switch the viewer. Drag to orbit, scroll to zoom, or double-click to reset. Select **Joints** to inspect control angles.
+- **Train** to configure a new policy. Use **Continue training** on the Fly tab to inherit a checkpoint’s bird and physics. A blank name creates a separate run. Specify an existing run’s name to continue in that folder from one of its checkpoints.
+- **Jobs** to inspect output and stop a job. Closing the window also stops training and recording. Saved checkpoints remain available.
+- **Record selected checkpoint** to simulate one or more birds. The recording opens when ready. Pause, seek, change speed or switch birds in the playback bar. Saved recordings live in `replays/`. The app can also read data from older HTML replays there without executing the page.
 
-The hub uses only the Python standard library and runs the same `train.py` and `replay.py` commands shown below, so the command line still works the same way. You can use `--port` to change the port or `--no-browser` to stop it opening a browser.
+The charts follow the run selected under Fly. Watching training follows its latest checkpoint as new ones are saved.
 
 ### Windows and NVIDIA GPUs
 
@@ -34,6 +34,23 @@ Training runs on NVIDIA GPUs through CUDA, on Windows and Linux.
 - **Windows:** `start.bat` needs Python 3 from python.org with "Add python.exe to PATH" ticked. Every time it starts, `setup_env.py` checks that PyTorch can actually run on your NVIDIA GPU. If it can't, for example because a CPU-only build was installed or the build is too old for the card, it reinstalls the right CUDA build automatically, picked from your driver's CUDA version. RTX 50-series cards need a driver that supports CUDA 12.8 or newer, and the script tells you if yours is too old. The hub's top bar should show **CUDA**. It warns you if an NVIDIA GPU is present but unused.
 - **`torch.compile`:** the Windows launcher selects the Triton version that matches PyTorch. Training reports which parts compiled successfully and falls back to eager PyTorch if a compiler is unavailable. The first iteration includes compiler warm-up. Use `--no-compile` for short smoke tests and compare later iterations when measuring throughput.
 - **Linux:** the default `pip install torch` already includes CUDA, so `./start.sh` works as is.
+
+## Native acceleration
+
+The default `wings-v2` and legacy `massless` models use the hand-written solver in `flight_kernel.h` when available. They keep the same physics substeps and checkpoint format. The solver factors the coupled mass matrix and handles joint impacts with a constrained solve. Floating-point rounding and the order of random draws can change trajectories and training results.
+
+- Apple GPU training uses Metal through `torch.mps.compile_shader` when available.
+- On macOS and Linux, the CPU backend builds on first use with Clang and caches the library in `__pycache__/`. Single-bird macOS inference also uses Accelerate.
+- Soaring, `wings-v1`, CUDA and unsupported platforms use the PyTorch implementation. Set `NEURAL_FLIGHT_NATIVE=0` to force PyTorch. The training flag `--no-compile` controls `torch.compile` independently.
+
+Run these from the project directory to compare the original eager PyTorch simulation and the native code on the same machine.
+
+```bash
+.venv/bin/python benchmark.py
+.venv/bin/python benchmark.py --device mps --birds 1024 --steps 20
+```
+
+The benchmark reports median time per control step after warm-up, first with fixed actions and then with a deterministic policy. It excludes application startup, drawing, file output, and PPO updates. The viewer stays paced at real time.
 
 ## Bird species
 
@@ -75,7 +92,7 @@ uv venv && uv pip install -r requirements.txt
 
 The training setup:
 
-- **8,192 birds** fly in parallel, with the physics fused into GPU kernels by `torch.compile`.
+- **8,192 birds** fly in parallel, with Metal on supported Macs or PyTorch on other GPUs.
 - **PPO** with GAE, adaptive learning rate and running observation normalisation.
 - **Ring curriculum:** rings start at 4 m radius and shrink to 2 m as the birds improve.
 - **Learning speed:** it learns to fly through rings in about 150–200 iterations (around 10 minutes).
@@ -87,10 +104,10 @@ On macOS, use `caffeinate -i` so the machine doesn't sleep mid-run.
 ## Replays
 
 ```bash
-.venv/bin/python replay.py --ckpt runs/fresh/iter_300.pt --birds 4 --seconds 60 --out replay.html
+.venv/bin/python replay.py --ckpt runs/fresh/iter_300.pt --birds 4 --seconds 60 --out replays/replay.json
 ```
 
-This flies the policy in the PyTorch simulator and writes a recorded three.js replay using `viewer_template.html`. `runs/fresh/make_replays.sh` makes one for every snapshot.
+This saves a JSON recording for the desktop viewer. `runs/fresh/make_replays.sh` makes one for every snapshot.
 
 ## Known simplifications
 

@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import hub
+import jobs as hub
 
 
 class HubTest(unittest.TestCase):

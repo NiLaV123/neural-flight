@@ -20,6 +20,7 @@ import time
 import torch
 
 from bird_env import SPECIES_INFO, BirdEnv
+from fast_flight import flight_policy
 from train import ActorCritic, env_config
 
 torch.set_num_threads(1)          # stay out of the way of training
@@ -85,6 +86,7 @@ def main():
                     env.ring_radius = float(ck.get("ring_radius", env.ring_radius))
                     fresh = False
                 ac.load_state_dict(ck["model"]); ac.eval()
+                policy = flight_policy(env, ac)
                 emit(t="meta", meta=meta_of(env, ck))
                 if fresh:
                     env.reset(torch.ones(1, dtype=torch.bool))
@@ -94,7 +96,7 @@ def main():
                     last_th = env.therm[0].clone()
 
         with torch.no_grad():
-            _, term, trunc, info = env.step(ac.act_deterministic(env.obs()))
+            _, term, trunc, info = env.step(policy(env.obs()))
         emit(t="f", f=r3(env.pos[0].tolist()) + r3(env.quat[0].tolist()) + r3(env.joints[0].tolist())
              + [round(info["energy"][0].item(), 3), round(info["power"][0].item(), 1)])
         if info["passed"][0]:

@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -69,7 +70,7 @@ class TrainingSmokeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             out_dir = Path(temp)
             self.train(out_dir, "--envs", "1")
-            replay_out = out_dir / "nested" / "replay.html"
+            replay_out = out_dir / "nested" / "replay.json"
             with tempfile.TemporaryDirectory() as external_cwd:
                 cmd = [sys.executable, str(ROOT / "replay.py"),
                        "--ckpt", str(out_dir / "latest.pt"),
@@ -77,7 +78,8 @@ class TrainingSmokeTest(unittest.TestCase):
                 result = subprocess.run(cmd, cwd=external_cwd, capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertTrue(replay_out.is_file())
-            self.assertIn("Bird Flight Replay", replay_out.read_text(encoding="utf-8"))
+            recording = json.loads(replay_out.read_text(encoding="utf-8"))
+            self.assertEqual(len(recording["birds"][0]["frames"]), 25)
 
 
 if __name__ == "__main__":

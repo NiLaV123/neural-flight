@@ -1,5 +1,5 @@
 """
-Fly a trained policy and write an interactive 3D replay (replay.html).
+Fly a trained policy and write an offline recording for the desktop viewer.
 
     python replay.py --ckpt checkpoints/best.pt --birds 4 --seconds 60
 """
@@ -10,9 +10,9 @@ from pathlib import Path
 import torch
 
 from bird_env import SPECIES_INFO, BirdEnv
+from fast_flight import flight_policy
 from train import ActorCritic, env_config
 
-ROOT = Path(__file__).resolve().parent
 
 
 def main():
@@ -21,7 +21,7 @@ def main():
     p.add_argument("--birds", type=int, default=4)
     p.add_argument("--seconds", type=float, default=60)
     p.add_argument("--seed", type=int, default=1)
-    p.add_argument("--out", default="replay.html")
+    p.add_argument("--out", default="replays/replay.json")
     args = p.parse_args()
     if args.birds < 1:
         p.error("--birds must be at least 1")
@@ -35,6 +35,7 @@ def main():
     radius = env.ring_radius
     ac = ActorCritic(env.N_OBS, BirdEnv.N_ACT)
     ac.load_state_dict(ck["model"]); ac.eval()
+    policy = flight_policy(env, ac)
     env.MAX_STEPS = 10 ** 9
     env.RING_TIMEOUT = 10 ** 9
 
@@ -46,7 +47,7 @@ def main():
     r3 = lambda xs: [round(x, 3) for x in xs]
     with torch.no_grad():
         for t in range(n_steps):
-            a = ac.act_deterministic(env.obs())
+            a = policy(env.obs())
             _, term, _, info = env.step(a)
             for b in range(args.birds):
                 if not alive[b]:
@@ -77,11 +78,12 @@ def main():
                 colors=list(env.COLORS), tail_area=list(env.TAIL_AREA), wing_momentum=env.wing_dynamics,
                 physics=env.physics, energy_budget=env.energy_budget, soaring=env.soaring,
                 z0=env.Z0, thermal_top=env.THERMAL_TOP)
-    template = (ROOT / "viewer_template.html").read_text(encoding="utf-8")
-    html = template.replace("__DATA__", json.dumps(dict(meta=meta, birds=birds)))
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(html, encoding="utf-8")
+    temp = out_path.with_suffix(out_path.suffix + ".tmp")
+    with temp.open("w", encoding="utf-8") as file:
+        json.dump(dict(meta=meta, birds=birds), file, separators=(",", ":"))
+    temp.replace(out_path)
     print("wrote", args.out)
 
 

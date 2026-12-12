@@ -110,6 +110,24 @@ def save_checkpoint(ck, path):
         temp_path.unlink(missing_ok=True)
 
 
+def advantages(reward, value, done, last, gamma, lam, metal=None):
+    """Generalized advantage estimation, with one Metal thread per bird."""
+    steps, birds = reward.shape
+    adv = torch.empty_like(reward)
+    if metal is not None:
+        metal.advantages(reward, value, done, last.contiguous(), adv, steps, float(gamma),
+                         float(gamma * lam), threads=birds)
+        return adv
+    gae = torch.zeros_like(last)
+    for t in reversed(range(steps)):
+        nv = last if t == steps - 1 else value[t + 1]
+        nd = 1.0 - done[t]
+        delta = reward[t] + gamma * nv * nd - value[t]
+        gae = delta + gamma * lam * nd * gae
+        adv[t] = gae
+    return adv
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--envs", type=int, default=8192)
@@ -162,6 +180,8 @@ def main():
         ck = torch.load(args.resume, map_location=dev)
         cfg = env_config(ck)  # a checkpoint only makes sense with the bird it was trained on
     env = BirdEnv(args.envs, dev, compile=not args.no_compile, **cfg)
+    if env.kernel:
+        print("Physics backend:", "Metal" if env.kernel.metal else "native CPU", flush=True)
     env.ring_radius = 2 * env.RING_MIN_R
     print(f"species: {env.species} | physics: {env.physics} | energy budget: {'on' if env.energy_budget else 'off'} | "
           f"soaring: {'on' if env.soaring else 'off'} | mass {env.MASS} kg | span {2 * env.HALF_SPAN:.2f} m", flush=True)
@@ -199,8 +219,7 @@ def main():
     effort_totals = torch.zeros(2, device=dev)
     effort_count = 0
     async_gpu = dev.type in ("cuda", "mps")
-    terminal_obs = torch.empty_like(buf["obs"]) if async_gpu else None
-    truncated = torch.empty(T, N, dtype=torch.bool, device=dev) if async_gpu else None
+    terminal_obs = truncated = None
     lr = opt.param_groups[0]["lr"]
     best_rings = -1.0
     if ck is not None and (out / "best.pt").is_file():
@@ -215,6 +234,12 @@ def main():
     last_it = start_it + args.iters - 1
     for it in range(start_it, last_it + 1):
         t0 = time.time()
+        # No episode can time out before MAX_STEPS, even when resuming weights
+        # (all environment states start fresh). Avoid redundant pre-reset observations.
+        can_truncate = (it - start_it + 1) * T >= env.MAX_STEPS
+        if async_gpu and can_truncate and terminal_obs is None:
+            terminal_obs = torch.empty_like(buf["obs"])
+            truncated = torch.empty(T, N, dtype=torch.bool, device=dev)
         # ------------------------------------------------ rollout (all on GPU)
         with torch.no_grad():
             for t in range(T):
@@ -223,10 +248,10 @@ def main():
                 rew, _, trunc, info = env.step(a)
                 done = info["done"]
                 ep_ret += rew; ep_len += 1
-                if async_gpu:
+                if async_gpu and can_truncate:
                     terminal_obs[t] = env.obs()
                     truncated[t] = trunc
-                elif trunc.any():
+                elif not async_gpu and trunc.any():
                     rew = rew + args.gamma * torch.where(trunc, ac.value(env.obs()), 0.0)
                 buf["obs"][t] = obs; buf["act"][t] = a; buf["logp"][t] = d.log_prob(a).sum(-1)
                 buf["val"][t] = v; buf["rew"][t] = rew; buf["done"][t] = done.float()
@@ -238,7 +263,7 @@ def main():
                 obs = env.obs()
             last_val = ac.value(obs)
             # Batch time-limit bootstrapping before GAE to sync once per GPU rollout.
-            if async_gpu and truncated.any():
+            if async_gpu and can_truncate and truncated.any():
                 buf["rew"][truncated] += args.gamma * ac.value(terminal_obs[truncated])
             completed.masked_fill_(~buf["done"].bool().unsqueeze(-1), 0)
             episode_totals += completed.sum(dim=(0, 1))
@@ -247,15 +272,8 @@ def main():
             effort_totals += effort.sum(dim=0)
             effort_count += T * N
 
-            # GAE
-            adv = torch.zeros_like(buf["rew"])
-            gae = torch.zeros(N, device=dev)
-            for t in reversed(range(T)):
-                nv = last_val if t == T - 1 else buf["val"][t + 1]
-                nd = 1.0 - buf["done"][t]
-                delta = buf["rew"][t] + args.gamma * nv * nd - buf["val"][t]
-                gae = delta + args.gamma * args.lam * nd * gae
-                adv[t] = gae
+            adv = advantages(buf["rew"], buf["val"], buf["done"], last_val, args.gamma, args.lam,
+                             env.kernel.lib if env.kernel and env.kernel.metal else None)
             ret = adv + buf["val"]
 
         # ------------------------------------------------ PPO update

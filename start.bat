@@ -8,8 +8,8 @@ if not exist ".venv\Scripts\python.exe" (
   ".venv\Scripts\python.exe" setup_env.py || goto :fail
 )
 rem every start: make sure PyTorch can use the NVIDIA GPU (replaces a CPU-only build automatically)
-".venv\Scripts\python.exe" setup_env.py --ensure
-".venv\Scripts\python.exe" hub.py %*
+".venv\Scripts\python.exe" setup_env.py --ensure || goto :fail
+start "" ".venv\Scripts\pythonw.exe" hub.py %*
 goto :eof
 
 :nopython

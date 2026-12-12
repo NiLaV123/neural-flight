@@ -1,2 +1,3 @@
 torch>=2.4
 numpy
+PySide6-Essentials>=6.7

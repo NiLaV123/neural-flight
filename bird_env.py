@@ -38,6 +38,9 @@ Controls (9 per bird, each in [-1, 1]):
   tail:       pitch (elevator), tilt (roll of tail -> yaw/side force), spread (area)
 """
 import math
+import os
+import warnings
+import subprocess
 import torch
 import torch.nn.functional as tnf
 
@@ -208,7 +211,7 @@ class BirdEnv:
         return {"massless": 38, "wings-v1": 42, "wings-v2": 52}[physics]
 
     def __init__(self, num_envs, device, ring_radius=None, compile=False, species="hawk", physics="wings-v2",
-                 energy_cost=0.0, energy_budget=False, soaring=False, wing_dynamics=None):
+                 energy_cost=0.0, energy_budget=False, soaring=False, wing_dynamics=None, native=None):
         if wing_dynamics is not None:          # older API
             physics = "wings-v1" if wing_dynamics else "massless"
         if species not in SPECIES:
@@ -300,9 +303,18 @@ class BirdEnv:
         self.rings = torch.zeros_like(self.steps)
         impl = self._substep_v2 if self.v2 else (self._substep_dyn if self.wing_dynamics else self._substep_impl)
         self._substep = self._compiled(impl, "_substep", "Physics") if compile else impl
+        self.kernel = None
         self._reset = self._reset_impl
         self.reset(torch.ones(num_envs, dtype=torch.bool, device=device))
-        if compile and self.static_masks:
+        if native is None:
+            native = os.environ.get("NEURAL_FLIGHT_NATIVE", "1") != "0"
+        if native and not soaring and physics != "wings-v1" and torch.device(device).type in ("cpu", "mps"):
+            try:
+                from fast_flight import Kernel
+                self.kernel = Kernel(self)
+            except (OSError, RuntimeError, AttributeError, subprocess.SubprocessError) as exc:
+                warnings.warn(f"Native flight kernel unavailable, using PyTorch: {exc}")
+        if compile and self.static_masks and self.kernel is None:
             self._reset = self._compiled(self._reset_impl, "_reset", "Reset")
             self._transition = self._compiled(self._transition, "_transition", "Environment transition")
             self._observe = self._compiled(self._observe, "_observe", "Observations")
@@ -465,7 +477,10 @@ class BirdEnv:
 
     # ------------------------------------------------------------------ reset
     def reset(self, mask):
-        self._reset(mask)
+        if self.kernel and self.kernel.metal:
+            self.kernel.reset(self, mask)
+        else:
+            self._reset(mask)
 
     def _reset_impl(self, mask):
         rows = self._active_rows(mask)
@@ -533,7 +548,7 @@ class BirdEnv:
 
     # ------------------------------------------------------------------ obs
     def obs(self):
-        return self._observe()
+        return self.kernel.obs(self) if self.kernel else self._observe()
 
     def _observe(self):
         R = quat_to_mat(self.quat)
@@ -760,6 +775,8 @@ class BirdEnv:
 
     # ------------------------------------------------------------------ step
     def step(self, action):
+        if self.kernel:
+            return self.kernel.step(self, action)
         action = action.clamp(-1, 1)
         self.target = self.j_lo + (action + 1) * 0.5 * (self.j_hi - self.j_lo)
         start_pos = self.pos.clone()
