@@ -52,6 +52,7 @@ def run_config(d):
     return {
         "species": cfg.get("species", "hawk"),
         "physics": physics,
+        "network": cfg.get("network", "standard"),
         "wing_dynamics": physics != "massless",
         "energy_cost": cfg.get("energy_cost", 0.0),
         "energy_budget": cfg.get("energy_budget", False),
@@ -260,6 +261,10 @@ def start_training(body):
     if resume:
         cmd += ["--resume", str(resume.relative_to(ROOT))]
     else:
+        network = body.get("network", "standard")
+        if network not in ("standard", "compact", "shallow"):
+            raise ValueError("bad network")
+        cmd += ["--network", network]
         species = body.get("species", "hawk")
         if species not in SPECIES:
             raise ValueError(f"unknown species {species}")

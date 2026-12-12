@@ -99,6 +99,76 @@ class NativeTest(unittest.TestCase):
             torch.testing.assert_close(env.prev_dist, (env.ring_pos - env.pos).norm(dim=1))
             self.assertTrue(torch.isfinite(env.obs()).all())
 
+    def test_soaring_matches_reference_and_replaces_distant_thermals(self):
+        for device in self.devices():
+            with self.subTest(device=device):
+                args = {"species": "eagle", "soaring": True, "energy_budget": True}
+                torch.manual_seed(7)
+                ref = BirdEnv(8, device, native=False, **args)
+                torch.manual_seed(7)
+                fast = BirdEnv(8, device, native=True, **args)
+                self.assertIsNotNone(fast.kernel)
+                torch.testing.assert_close(fast.obs(), ref.obs(), atol=1e-5, rtol=1e-5)
+                act = torch.randn(8, 9, device=device)
+                a, b = ref.step(act), fast.step(act)
+                torch.testing.assert_close(a[0], b[0], atol=0.001, rtol=0.001)
+                torch.testing.assert_close(ref.obs(), fast.obs(), atol=0.001, rtol=0.001)
+                fast.therm[0, 0, 0] = 5000
+                fast.step(act)
+                distance = (fast.therm[0, 0, :2] - fast.pos[0, :2]).norm().item()
+                self.assertGreaterEqual(distance, 39.99)
+                self.assertLessEqual(distance, 110.01)
+                keep = fast.therm[1:].clone()
+                fast.reset(torch.arange(8, device=device) == 0)
+                torch.testing.assert_close(fast.therm[1:], keep)
+                torch.testing.assert_close(fast.obs(), fast._observe(), atol=1e-5, rtol=1e-5)
+
+    def test_metal_rollout_preserves_terminal_observation(self):
+        if "mps" not in self.devices():
+            self.skipTest("Metal unavailable")
+        n = 8
+        env = BirdEnv(n, "mps", soaring=True)
+        kernel = env.kernel
+        env.steps[0] = env.MAX_STEPS - 1
+        env.since_ring[1] = env.RING_TIMEOUT
+        values, flags = kernel.simulate(env, torch.zeros(n, 9, device="mps"))
+        before = env.obs()
+
+        def zeros(*shape):
+            return torch.zeros(*shape, device="mps")
+
+        completed, effort = zeros(2, n, 3), zeros(2, n, 2)
+        reward, done, returns = zeros(2, n), zeros(2, n), zeros(n)
+        obs, terminal = zeros(n, 52), zeros(2, n, 52)
+        truncated = torch.zeros(2, n, device="mps", dtype=torch.bool)
+        kernel.lib.finish_rollout_step(
+            kernel.state,
+            kernel.params,
+            kernel.counts,
+            values,
+            flags,
+            torch.rand(34, n, device="mps"),
+            returns,
+            completed,
+            effort,
+            reward,
+            done,
+            obs,
+            terminal,
+            truncated,
+            1,
+            threads=n,
+        )
+        torch.testing.assert_close(terminal[1, 0], before[0])
+        torch.testing.assert_close(obs, env.obs())
+        torch.testing.assert_close(reward[1], values[:, 0])
+        torch.testing.assert_close(effort[1], values[:, 1:])
+        self.assertEqual(truncated.sum().item(), 1)
+        self.assertEqual(done.sum().item(), 2)
+        self.assertEqual(completed[1, 0, 1].item(), env.MAX_STEPS)
+        self.assertEqual(env.steps[:2].tolist(), [0, 0])
+        self.assertEqual(returns[:2].tolist(), [0, 0])
+
     def test_checkpoint_actor(self):
         for physics in ("massless", "wings-v2"):
             env = BirdEnv(1, "cpu", physics=physics)
@@ -123,5 +193,4 @@ class NativeTest(unittest.TestCase):
 
     def test_fallback(self):
         self.assertIsNone(BirdEnv(1, "cpu", native=False).kernel)
-        self.assertIsNone(BirdEnv(1, "cpu", soaring=True).kernel)
         self.assertIsNone(BirdEnv(1, "cpu", physics="wings-v1").kernel)

@@ -76,11 +76,11 @@ def main():
                     continue
                 mtime = m
                 new_cfg = env_config(ck)
-                if env is None or new_cfg != cfg:
+                if env is None or new_cfg != cfg or ac.network != ck.get("network", "standard"):
                     cfg = new_cfg
                     env = BirdEnv(1, "cpu", ring_radius=float(ck.get("ring_radius", 2.5)), **cfg)
                     env.MAX_STEPS = 10 ** 9
-                    ac = ActorCritic(env.N_OBS, BirdEnv.N_ACT)
+                    ac = ActorCritic(env.N_OBS, BirdEnv.N_ACT, ck.get("network", "standard"))
                     fresh = True
                 else:
                     env.ring_radius = float(ck.get("ring_radius", env.ring_radius))

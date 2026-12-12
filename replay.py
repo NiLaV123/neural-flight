@@ -33,7 +33,7 @@ def main():
     cfg = env_config(ck)
     env = BirdEnv(args.birds, "cpu", ring_radius=float(ck.get("ring_radius", 2.5)), **cfg)
     radius = env.ring_radius
-    ac = ActorCritic(env.N_OBS, BirdEnv.N_ACT)
+    ac = ActorCritic(env.N_OBS, BirdEnv.N_ACT, ck.get("network", "standard"))
     ac.load_state_dict(ck["model"]); ac.eval()
     policy = flight_policy(env, ac)
     env.MAX_STEPS = 10 ** 9

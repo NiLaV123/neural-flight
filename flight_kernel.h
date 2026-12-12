@@ -23,12 +23,14 @@ inline float length(V a) { return sqrt(dot(a, a)); }
 struct State {
     float pos[3], vel[3], quat[4], omega[3], joints[9], target[9], qd[6];
     float work, acc[3], dom[3], energy, ring[3], normal[3], distance;
+    float wind, direction[2], thermals[6][4];
 };
 struct Params {
     float h, steps, mass, body, drag, incidence, tail_min, tail_max;
     float shoulder[3], tail[3], inertia[3], radius[3], area[3], chord[3], weight[3];
     float low[9], high[9], rate[9], kp[3], kd[3], limit[3];
     float aero, offset[2], max_speed, reserve, weak, basal, food, cost, dt, min_start, max_start, spacing;
+    float soaring, roughness, top, sink, max_wind, updraft[2], thermal_radius[2];
 };
 
 inline V load3(MEM const float *p) { return {p[0], p[1], p[2]}; }
@@ -76,6 +78,89 @@ inline V flow_force(Wing w, V u, float area) {
     return (pressure * cl) * (lift / max(length(lift), 1e-6f)) - (pressure * cd) * unit;
 }
 
+inline V motion(Wing w, V d, V speed) {
+    return cross(w.flap, d) * speed.x + cross(w.sweep, d) * speed.y + cross(w.twist, d) * speed.z;
+}
+
+#ifdef __METAL_VERSION__
+// The left and right wings have no direct coupling. Keep the four 3x3
+// diagonal blocks and five off-diagonal blocks in registers on the GPU.
+using Mat = float3x3;
+struct System {
+    Mat linear, angular, coupling;
+    Mat joint[2], translation[2], rotation[2];
+    V force, torque, hinge[2];
+};
+inline Mat diagonal(V d) { return Mat(V{d.x, 0, 0}, V{0, d.y, 0}, V{0, 0, d.z}); }
+inline Mat lever(V d) { return Mat(V{0, -d.z, d.y}, V{d.z, 0, -d.x}, V{-d.y, d.x, 0}); }
+inline void accumulate(thread System &a, int side, Wing w, V r, V d, V force, float mass) {
+    Mat axes = Mat(w.flap, w.sweep, w.twist);
+    a.force += force;
+    a.torque += cross(r, force);
+    a.hinge[side] += transpose(axes) * cross(d, force);
+}
+
+// The wing's point locations are linear combinations of span and chord.
+// Sum their first and second moments once, then transform the moments into
+// body coordinates instead of forming a Jacobian for each mass point.
+inline Mat outer(V x, V y) { return Mat(x * y.x, x * y.y, x * y.z); }
+inline Mat rotational(Mat second) { return Mat(second[0].x + second[1].y + second[2].z) - second; }
+inline void add_inertia(thread System &a, int side, Wing w, V shoulder, constant Params &p) {
+    float mass = 0, r = 0, x = 0, rr = 0, xx = 0, rx = 0;
+    for (int b = 0; b < 3; b++) {
+        float m = p.weight[b], radius = p.radius[b];
+        float fwd = p.offset[0] * p.chord[b], aft = p.offset[1] * p.chord[b];
+        mass += 2 * m;
+        r += 2 * m * radius;
+        x += m * (fwd + aft);
+        rr += 2 * m * radius * radius;
+        xx += m * (fwd * fwd + aft * aft);
+        rx += m * radius * (fwd + aft);
+    }
+    V first = r * w.span + x * w.chord;
+    Mat cross_term = outer(w.span, w.chord);
+    Mat second =
+        rr * outer(w.span, w.span) + xx * outer(w.chord, w.chord) + rx * (cross_term + transpose(cross_term));
+    Mat shift = outer(first, shoulder);
+    Mat axes = Mat(w.flap, w.sweep, w.twist);
+    a.linear += Mat(mass);
+    a.coupling += lever(first + mass * shoulder);
+    a.angular += rotational(second + shift + transpose(shift) + mass * outer(shoulder, shoulder));
+    a.translation[side] = lever(first) * axes;
+    a.rotation[side] = rotational(second + shift) * axes;
+    a.joint[side] = transpose(axes) * rotational(second) * axes;
+}
+// Invert a symmetric 3x3 block using its adjugate.
+inline Mat inv3(Mat a) {
+    V co = cross(a[1], a[2]);
+    return Mat(co, cross(a[2], a[0]), cross(a[0], a[1])) * (1.f / dot(a[0], co));
+}
+struct Solution {
+    V acc, dom, joint[2];
+};
+inline Solution solve_blocks(System a) {
+    // Schur elimination of the two wing blocks, then translation.
+    Mat left[2], right[2];
+    for (int k = 0; k < 2; k++) {
+        Mat inverse = inv3(a.joint[k]);
+        left[k] = a.translation[k] * inverse;
+        right[k] = a.rotation[k] * inverse;
+        a.linear -= left[k] * transpose(a.translation[k]);
+        a.coupling -= left[k] * transpose(a.rotation[k]);
+        a.angular -= right[k] * transpose(a.rotation[k]);
+        a.force -= left[k] * a.hinge[k];
+        a.torque -= right[k] * a.hinge[k];
+        a.hinge[k] = inverse * a.hinge[k];
+    }
+    Mat lin = inv3(a.linear), cross_block = transpose(a.coupling) * lin;
+    Solution x;
+    x.dom = inv3(a.angular - cross_block * a.coupling) * (a.torque - cross_block * a.force);
+    x.acc = lin * (a.force - a.coupling * x.dom);
+    for (int k = 0; k < 2; k++)
+        x.joint[k] = a.hinge[k] - transpose(left[k]) * x.acc - transpose(right[k]) * x.dom;
+    return x;
+}
+#else
 // Factor only the lower triangle. Joint impacts prescribe delta velocities on
 // stopped axes. Eliminate those columns first, then solve for the free axes.
 struct System {
@@ -102,10 +187,6 @@ inline void solve(LOCAL System &a, LOCAL float *x) {
     }
 }
 
-inline V motion(Wing w, V d, V speed) {
-    return cross(w.flap, d) * speed.x + cross(w.sweep, d) * speed.y + cross(w.twist, d) * speed.z;
-}
-
 // Only nine of the twelve columns are nonzero for a given wing.
 inline void accumulate(LOCAL System &a, int side, Wing w, V r, V d, V force, float mass) {
     V jac[9] = {{1, 0, 0},      {0, 1, 0},        {0, 0, 1},         {0, -r.z, r.y},   {r.z, 0, -r.x},
@@ -118,6 +199,23 @@ inline void accumulate(LOCAL System &a, int side, Wing w, V r, V d, V force, flo
                 a.m[row][j < 6 ? j : j + 3 * side] += mass * dot(jac[i], jac[j]);
         }
     }
+}
+
+#endif
+
+// Logarithmic wind profile plus the six Gaussian thermal columns. Recompute
+// at each physics substep, including when a bird moves across a thermal.
+inline V wind_at(MEM const State &s, PARAM Params &p, V pos) {
+    float z = max(.3f, pos.z);
+    float horizontal = s.wind * log(z / p.roughness) / log(10.f / p.roughness);
+    float up = 0;
+    for (int i = 0; i < 6; i++) {
+        MEM const float *t = s.thermals[i];
+        float x = pos.x - t[0], y = pos.y - t[1];
+        up += t[2] * exp(-(x * x + y * y) / (t[3] * t[3]));
+    }
+    return {horizontal * s.direction[0], horizontal * s.direction[1],
+            up / (1 + exp((z - p.top) / 8.f)) - p.sink};
 }
 
 template <bool dynamic_wings> inline void advance(MEM State &s, PARAM Params &p, MEM const float *action) {
@@ -140,7 +238,8 @@ template <bool dynamic_wings> inline void advance(MEM State &s, PARAM Params &p,
     }
     for (int step = 0; step < int(p.steps); step++) {
         Basis r = orientation(qw, q);
-        V air = localize(r, vel), gravity = localize(r, V{0, 0, -9.81f});
+        V air = localize(r, p.soaring > 0 ? vel - wind_at(s, p, pos) : vel),
+          gravity = localize(r, V{0, 0, -9.81f});
         for (int i = dynamic_wings ? 6 : 0; i < 9; i++)
             j[i] += bound(target[i] - j[i], p.rate[i] * h);
         Wing tw = wing(j[7], 0, j[6], 1);
@@ -157,6 +256,10 @@ template <bool dynamic_wings> inline void advance(MEM State &s, PARAM Params &p,
             if (dynamic_wings)
                 next = wing(sign * (j[k] + .001f * rate.x), sign * (j[k + 1] + .001f * rate.y),
                             j[k + 2] + .001f * rate.z + p.incidence, sign);
+#ifdef __METAL_VERSION__
+            if (dynamic_wings)
+                add_inertia(a, side, w, sh, p);
+#endif
             for (int b = 0; b < 3; b++) {
                 V d = w.span * p.radius[b];
                 if (dynamic_wings)
@@ -183,6 +286,62 @@ template <bool dynamic_wings> inline void advance(MEM State &s, PARAM Params &p,
             prev[side] = w.span;
         }
         if (dynamic_wings) {
+#ifdef __METAL_VERSION__
+            a.linear += Mat(p.body + 1e-7f);
+            a.angular += diagonal(inertia + 1e-7f);
+            a.force += force + p.body * gravity;
+            a.torque += torque;
+            V tau[2], free_axis[2];
+            for (int k = 0; k < 2; k++) {
+                for (int b = 0; b < 3; b++) {
+                    int i = 3 * k + b;
+                    tau[k][b] =
+                        bound(p.kp[b] * (target[i] - j[i]) - p.kd[b] * speed[i], p.limit[b] * strength);
+                }
+                a.hinge[k] += tau[k];
+                a.joint[k] += Mat(1e-7f);
+            }
+            Solution u = solve_blocks(a), impulse = {};
+            bool impact = false;
+            for (int k = 0; k < 2; k++) {
+                for (int b = 0; b < 3; b++) {
+                    int i = 3 * k + b;
+                    speed[i] = bound(speed[i] + u.joint[k][b] * h, p.max_speed);
+                    float y = j[i] + speed[i] * h;
+                    bool hit = (y <= p.low[i] && speed[i] < 0) || (y >= p.high[i] && speed[i] > 0);
+                    free_axis[k][b] = hit ? 0.f : 1.f;
+                    impact = impact || hit;
+                }
+            }
+            if (impact) {
+                // Fix stopped axes at zero and transfer their momentum to free coordinates.
+                a.force = a.torque = V(0);
+                for (int k = 0; k < 2; k++) {
+                    V mask = free_axis[k],
+                      stop = (1.f - mask) * V{speed[3 * k], speed[3 * k + 1], speed[3 * k + 2]};
+                    Mat keep = diagonal(mask);
+                    a.force += a.translation[k] * stop;
+                    a.torque += a.rotation[k] * stop;
+                    a.hinge[k] = mask * (a.joint[k] * stop);
+                    a.translation[k] = a.translation[k] * keep;
+                    a.rotation[k] = a.rotation[k] * keep;
+                    a.joint[k] = keep * a.joint[k] * keep + diagonal(1.f - mask);
+                }
+                impulse = solve_blocks(a);
+            }
+            for (int k = 0; k < 2; k++) {
+                for (int b = 0; b < 3; b++) {
+                    int i = 3 * k + b;
+                    speed[i] = free_axis[k][b] * (speed[i] + impulse.joint[k][b]);
+                    j[i] = clip(j[i] + speed[i] * h, p.low[i], p.high[i]);
+                    work += fabs(tau[k][b] * speed[i]) * h;
+                }
+            }
+            put(s.acc, u.acc);
+            put(s.dom, u.dom);
+            vel += world(r, u.acc * h + impulse.acc);
+            om += u.dom * h + impulse.dom;
+#else
             float tau[6], u[12], dv[12] = {};
             for (int i = 0; i < 3; i++) {
                 a.m[i][i] += p.body;
@@ -231,6 +390,7 @@ template <bool dynamic_wings> inline void advance(MEM State &s, PARAM Params &p,
             put(s.dom, dom);
             vel += world(r, acc * h + V{dv[0], dv[1], dv[2]});
             om += dom * h + V{dv[3], dv[4], dv[5]};
+#endif
         } else {
             vel += (world(r, force) + V{0, 0, -9.81f * p.mass}) / p.mass * h;
             om += torque / inertia * h;
@@ -277,8 +437,26 @@ inline void observe(MEM const State &s, PARAM Params &p, MEM float *o, bool full
         for (int i = 0; i < 6; i++)
             o[38 + i] = s.qd[i] / 30;
         o[44] = s.energy / p.reserve;
-        for (int i = 45; i < 52; i++)
-            o[i] = 0;
+        if (p.soaring > 0) {
+            put(o + 45, localize(r, wind_at(s, p, pos)) / 10.f);
+            V nearest = {0, 0, 0};
+            float best = 1e30f;
+            for (int i = 0; i < 6; i++) {
+                V offset = {s.thermals[i][0] - pos.x, s.thermals[i][1] - pos.y, 0};
+                float square = dot(offset, offset);
+                if (square < best) {
+                    best = square;
+                    nearest = offset;
+                    o[51] = s.thermals[i][2] / 5.f;
+                }
+            }
+            V relative = localize(r, nearest) / 50.f;
+            for (int i = 0; i < 3; i++)
+                o[48 + i] = bound(relative[i], 3);
+        } else {
+            for (int i = 45; i < 52; i++)
+                o[i] = 0;
+        }
     }
 }
 
@@ -335,11 +513,24 @@ inline void spawn(device State &s, constant Params &p, V origin, float heading, 
     put(s.normal, normal / length(normal));
     s.distance = length(point - load3(s.pos));
 }
-kernel void reset_birds(device State *states, constant Params &p, device long *counts,
-                        device const bool *mask, device const float *randoms,
-                        uint i [[thread_position_in_grid]], uint n [[threads_per_grid]]) {
-    if (!mask[i])
-        return;
+inline void update_thermals(device State &s, constant Params &p, device const float *randoms, uint n,
+                            bool reset) {
+    float near_radius = reset ? 0.f : 40.f;
+    for (int k = 0; k < 6; k++) {
+        device float *t = s.thermals[k];
+        float dx = s.pos[0] - t[0], dy = s.pos[1] - t[1];
+        if (!reset && dx * dx + dy * dy <= 130.f * 130.f)
+            continue;
+        device const float *u = randoms + 4 * k * n;
+        float angle = u[0] * 6.283185307f, distance = near_radius + u[n] * (110.f - near_radius);
+        t[0] = s.pos[0] + distance * cos(angle);
+        t[1] = s.pos[1] + distance * sin(angle);
+        t[2] = mix(p.updraft[0], p.updraft[1], u[2 * n]);
+        t[3] = mix(p.thermal_radius[0], p.thermal_radius[1], u[3 * n]);
+    }
+}
+inline void restart(device State *states, constant Params &p, device long *counts,
+                    device const float *randoms, uint i, uint n) {
     device State &s = states[i];
     float yaw = randoms[i] * 3.141592654f, pitch = (2 * randoms[n + i] - 1) * .075f,
           roll = (2 * randoms[2 * n + i] - 1) * .1f;
@@ -360,7 +551,51 @@ kernel void reset_birds(device State *states, constant Params &p, device long *c
     for (int k = 0; k < 6; k++)
         s.qd[k] = 0;
     s.energy = p.reserve;
+    if (p.soaring > 0) {
+        s.wind = randoms[8 * n + i] * p.max_wind;
+        float direction = randoms[9 * n + i] * 6.283185307f;
+        s.direction[0] = cos(direction);
+        s.direction[1] = sin(direction);
+        update_thermals(s, p, randoms + 10 * n + i, n, true);
+    }
     spawn(s, p, pos, atan2(v.y, v.x), randoms + 5 * n + i, n);
+}
+kernel void reset_birds(device State *states, constant Params &p, device long *counts,
+                        device const bool *mask, device const float *randoms,
+                        uint i [[thread_position_in_grid]], uint n [[threads_per_grid]]) {
+    if (!mask[i])
+        return;
+    restart(states, p, counts, randoms, i, n);
+}
+
+// Write time-major PPO buffers before resetting finished episodes. Only a
+// time-limit truncation needs a pre-reset observation for value bootstrapping.
+kernel void finish_rollout_step(device State *states, constant Params &p, device long *counts,
+                                device const float *results, device const bool *flags,
+                                device const float *randoms, device float *episode_return,
+                                device float *completed, device float *effort, device float *rewards,
+                                device float *done, device float *next_obs, device float *terminal_obs,
+                                device bool *truncated, constant long &step,
+                                uint i [[thread_position_in_grid]], uint n [[threads_per_grid]]) {
+    long k = step * n + i;
+    int width = FULL ? 52 : 38;
+    bool ended = flags[4 * i + 3], timeout = flags[4 * i + 1];
+    float reward = results[3 * i];
+    episode_return[i] += reward;
+    rewards[k] = reward;
+    done[k] = ended ? 1.f : 0.f;
+    effort[2 * k] = results[3 * i + 1];
+    effort[2 * k + 1] = results[3 * i + 2];
+    put(completed + 3 * k,
+        ended ? V{episode_return[i], float(counts[3 * i]), float(counts[3 * i + 2])} : V{0, 0, 0});
+    truncated[k] = timeout;
+    if (timeout)
+        observe(states[i], p, terminal_obs + width * k, FULL);
+    if (ended) {
+        episode_return[i] = 0;
+        restart(states, p, counts, randoms, i, n);
+    }
+    observe(states[i], p, next_obs + width * i, FULL);
 }
 kernel void simulate(device State *states, constant Params &p, device const float *actions,
                      device long *counts, device float *results, device bool *flags, constant float &radius,
@@ -368,6 +603,8 @@ kernel void simulate(device State *states, constant Params &p, device const floa
                      uint i [[thread_position_in_grid]], uint n [[threads_per_grid]]) {
     transition<FULL>(states[i], p, actions + 9 * i, counts + 3 * i, results + 3 * i, flags + 4 * i, radius,
                      timeout, duration);
+    if (p.soaring > 0)
+        update_thermals(states[i], p, randoms + 3 * n + i, n, false);
     if (flags[4 * i + 2]) {
         V v = load3(states[i].vel);
         spawn(states[i], p, load3(states[i].ring), atan2(v.y, v.x), randoms + i, n);
@@ -409,7 +646,7 @@ template <class Function> void batch(int n, Function f) {
     for (int i = 0; i < n; i++)
         f(i);
 }
-static_assert(sizeof(Params) == 78 * 4 && sizeof(State) == 52 * 4 && sizeof(long) == 8);
+static_assert(sizeof(Params) == 87 * 4 && sizeof(State) == 79 * 4 && sizeof(long) == 8);
 extern "C" void simulate(State *states, const Params *p, const float *actions, long *counts, float *results,
                          bool *flags, float radius, long timeout, long duration, int n, bool full) {
     batch(n, [=](int i) {

@@ -41,6 +41,15 @@ class TrainingSmokeTest(unittest.TestCase):
             self.assert_optimizer_steps(ck, 2)
             self.assertAlmostEqual(ck["opt"]["param_groups"][0]["lr"], 1.5 * saved_lr)
 
+    def test_compact_resume_keeps_network(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            ck = self.train(out, "--envs", "2", "--network", "compact")
+            self.assertEqual(ck["model"]["actor.0.weight"].shape[0], 64)
+            resumed = self.train(out, "--envs", "2", "--resume", str(out / "latest.pt"))
+            self.assertEqual(resumed["network"], "compact")
+            self.assert_optimizer_steps(resumed, 2)
+
     def test_final_short_minibatch_updates(self):
         with tempfile.TemporaryDirectory() as temp:
             ck = self.train(Path(temp), "--envs", "3", "--mb-size", "2")

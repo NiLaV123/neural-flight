@@ -41,7 +41,7 @@ The default `wings-v2` and legacy `massless` models use the hand-written solver 
 
 - Apple GPU training uses Metal through `torch.mps.compile_shader` when available.
 - On macOS and Linux, the CPU backend builds on first use with Clang and caches the library in `__pycache__/`. Single-bird macOS inference also uses Accelerate.
-- Soaring, `wings-v1`, CUDA and unsupported platforms use the PyTorch implementation. Set `NEURAL_FLIGHT_NATIVE=0` to force PyTorch. The training flag `--no-compile` controls `torch.compile` independently.
+- Soaring and energy budgets run in the native solver with `wings-v2`. The `wings-v1` model, CUDA and unsupported platforms use the PyTorch implementation. Set `NEURAL_FLIGHT_NATIVE=0` to force PyTorch. The training flag `--no-compile` controls `torch.compile` independently.
 
 Run these from the project directory to compare the original eager PyTorch simulation and the native code on the same machine.
 
@@ -89,6 +89,16 @@ uv venv && uv pip install -r requirements.txt
 .venv/bin/python train.py                                  # hawk with full wing dynamics
 .venv/bin/python train.py --resume checkpoints/latest.pt   # continue a run
 ```
+
+For faster training on Apple Silicon, choose **Train → Preset → High throughput** for a new run. This selects **Shallow**, 8,192 parallel birds and 300 iterations. Species, physics, soaring and energy settings remain selectable. The following command uses that preset for a soaring eagle.
+
+```bash
+.venv/bin/python train.py --network shallow --envs 8192 --iters 300 --species eagle --soaring --energy-budget --out runs/eagle_fast
+```
+
+Choose an unused output folder. **Standard** uses hidden layers of 256, 256 and 128 units. **Compact** uses 64, 64 and 32. **Shallow** uses a single 32-unit hidden layer for each of the actor and critic. Smaller networks and larger training batches can change how quickly the policy learns and how well it flies. Check rings per episode alongside steps per second.
+
+Continuing a checkpoint preserves its network. Older checkpoints use Standard. On Metal, the solver uses 3×3 blocks for the coupled wing equations. PPO gathers observations, samples actions and calculates the clipped loss and its gradients in Metal. All networks use four PPO epochs and 16,384 samples per minibatch by default. For a throughput experiment, try `--mb-size 32768`. This halves the number of optimizer updates per full rollout on the high throughput preset and can slow learning. The steps/sec readout averages over the logging interval and counts each bird once per control step.
 
 The training setup:
 

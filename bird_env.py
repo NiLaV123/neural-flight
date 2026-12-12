@@ -308,7 +308,7 @@ class BirdEnv:
         self.reset(torch.ones(num_envs, dtype=torch.bool, device=device))
         if native is None:
             native = os.environ.get("NEURAL_FLIGHT_NATIVE", "1") != "0"
-        if native and not soaring and physics != "wings-v1" and torch.device(device).type in ("cpu", "mps"):
+        if native and physics != "wings-v1" and torch.device(device).type in ("cpu", "mps"):
             try:
                 from fast_flight import Kernel
                 self.kernel = Kernel(self)
@@ -533,7 +533,7 @@ class BirdEnv:
         far = d > 130.0
         if self.static_masks or far.any():
             fresh = self._new_thermals(self.pos, self.N_THERMALS, near=40.0)
-            self.therm = torch.where(far.unsqueeze(-1), fresh, self.therm)
+            self.therm.copy_(torch.where(far.unsqueeze(-1), fresh, self.therm))
 
     def wind_at(self, pos, wind_ref, wind_dir, therm):
         """World-frame wind [n, 3] at each bird's position."""

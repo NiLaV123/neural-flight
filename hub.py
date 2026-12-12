@@ -296,11 +296,16 @@ class Window(QWidget):
         self.name.setPlaceholderText("Automatic name")
         self.species = combo(jobs.SPECIES)
         self.species.setCurrentText("hawk")
+        self.network = combo(["Standard", "Compact", "Shallow"])
+        self.network.setToolTip(
+            "Compact has three smaller layers. Shallow has one layer and trains fastest. Both can change flight quality."
+        )
         self.physics = combo(["wings-v2", "wings-v1", "massless"])
         self.physics.currentTextChanged.connect(self.physics_changed)
         self.budget, self.soaring = QCheckBox("Energy budget"), QCheckBox("Soaring")
         self.cost = QLineEdit("0")
-        self.preset = combo(["Quick test", "Standard", "Long"])
+        self.preset = combo(["Quick test", "Standard", "Long", "High throughput"])
+        self.network.activated.connect(self.network_changed)
         self.iterations, self.envs = number(30, 1000000), number(1024, 1000000)
         self.preset.activated.connect(self.preset_changed)
         self.hardware = combo(["auto", "cpu", "mps", "cuda"])
@@ -317,6 +322,7 @@ class Window(QWidget):
             ("Run name", self.name),
             ("Species", self.species),
             ("Physics", self.physics),
+            ("Network", self.network),
             ("", self.budget),
             ("", self.soaring),
             ("Energy cost", self.cost),
@@ -454,6 +460,8 @@ class Window(QWidget):
         cfg = jobs.run_config(self.resume_path.parent)
         self.species.setCurrentText(cfg["species"])
         self.physics.setCurrentText(cfg["physics"])
+        self.network.setCurrentText(cfg["network"].title())
+        self.network_changed()
         self.budget.setChecked(cfg["energy_budget"])
         self.soaring.setChecked(cfg["soaring"])
         self.cost.setText(str(cfg["energy_cost"]))
@@ -463,15 +471,22 @@ class Window(QWidget):
 
     def physics_changed(self):
         fresh = self.resume_path is None
-        for widget in (self.physics, self.species):
+        self.preset.model().item(3).setEnabled(fresh or self.network.currentText() == "Shallow")
+        for widget in (self.physics, self.species, self.network):
             widget.setEnabled(fresh)
         for widget in (self.budget, self.soaring):
             widget.setEnabled(fresh and self.physics.currentIndex() == 0)
         self.cost.setEnabled(fresh and self.physics.currentIndex() != 2)
 
+    def network_changed(self):
+        if self.preset.currentIndex() == 3 and self.network.currentText() != "Shallow":
+            self.preset.setCurrentIndex(1)
+
     def preset_changed(self, index):
-        self.iterations.setValue([30, 300, 1500][index])
-        self.envs.setValue([1024, 8192, 8192][index])
+        self.iterations.setValue([30, 300, 1500, 300][index])
+        self.envs.setValue([1024, 8192, 8192, 8192][index])
+        if index == 3 and self.resume_path is None:
+            self.network.setCurrentText("Shallow")
 
     def train(self):
         try:
@@ -481,6 +496,7 @@ class Window(QWidget):
                     "resume": self.resume_path,
                     "species": self.species.currentText(),
                     "physics": self.physics.currentText(),
+                    "network": self.network.currentText().lower(),
                     "energy_budget": self.budget.isChecked(),
                     "soaring": self.soaring.isChecked(),
                     "energy_cost": self.cost.text(),

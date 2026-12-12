@@ -48,7 +48,10 @@ class RunningNorm(nn.Module):
         return ((x - self.mean) / (self.var.sqrt() + 1e-6)).clamp(-8, 8)
 
 
-def mlp(i, o, h=(256, 256, 128), out_gain=1.0):
+NETWORKS = {"standard": (256, 256, 128), "compact": (64, 64, 32), "shallow": (32,)}
+
+
+def mlp(i, o, h, out_gain=1.0):
     layers, last = [], i
     for w in h:
         l = nn.Linear(last, w)
@@ -61,11 +64,12 @@ def mlp(i, o, h=(256, 256, 128), out_gain=1.0):
 
 
 class ActorCritic(nn.Module):
-    def __init__(self, n_obs, n_act):
+    def __init__(self, n_obs, n_act, network="standard"):
         super().__init__()
+        self.network = network
         self.norm = RunningNorm(n_obs)
-        self.actor = mlp(n_obs, n_act, out_gain=0.01)
-        self.critic = mlp(n_obs, 1, out_gain=1.0)
+        self.actor = mlp(n_obs, n_act, NETWORKS[network], out_gain=0.01)
+        self.critic = mlp(n_obs, 1, NETWORKS[network], out_gain=1.0)
         self.log_std = nn.Parameter(torch.full((n_act,), -0.5))
 
     def dist(self, obs):
@@ -145,6 +149,7 @@ def main():
     p.add_argument("--no-compile", action="store_true")
     p.add_argument("--out", default="checkpoints")
     p.add_argument("--snapshots", default="", help="comma-separated iterations to save as iter_<N>.pt, e.g. 0,10,30,60")
+    p.add_argument("--network", choices=NETWORKS, default="standard", help="hidden layer sizes for new policies")
     p.add_argument("--species", default="hawk", choices=list(SPECIES))
     p.add_argument("--physics", default="wings-v2", choices=list(BirdEnv.PHYSICS),
                    help="wings-v2: full wing dynamics (default); wings-v1: simpler wing momentum; "
@@ -185,7 +190,9 @@ def main():
     env.ring_radius = 2 * env.RING_MIN_R
     print(f"species: {env.species} | physics: {env.physics} | energy budget: {'on' if env.energy_budget else 'off'} | "
           f"soaring: {'on' if env.soaring else 'off'} | mass {env.MASS} kg | span {2 * env.HALF_SPAN:.2f} m", flush=True)
-    ac = ActorCritic(env.N_OBS, BirdEnv.N_ACT).to(dev)
+    network = ck.get("network", "standard") if ck is not None else args.network
+    print("Network:", network, flush=True)
+    ac = ActorCritic(env.N_OBS, BirdEnv.N_ACT, network).to(dev)
     opt = torch.optim.Adam(ac.parameters(), lr=args.lr if args.lr is not None else 3e-4)
     start_it = 0
     if ck is not None:
@@ -198,11 +205,11 @@ def main():
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     with (out / "config.json").open("w", encoding="utf-8") as fh:
-        json.dump(dict(cfg, wing_dynamics=cfg["physics"] != "massless", envs=args.envs), fh, indent=2)
+        json.dump(dict(cfg, network=network, wing_dynamics=cfg["physics"] != "massless", envs=args.envs), fh, indent=2)
 
     def checkpoint(it):
         return dict(model=ac.state_dict(), opt=opt.state_dict(), iter=it, ring_radius=env.ring_radius,
-                    best_rings=best_rings, **cfg)
+                    best_rings=best_rings, network=network, **cfg)
 
     T, N = args.steps, args.envs
     buf = {k: torch.zeros(T, N, *s, device=dev) for k, s in
@@ -215,11 +222,20 @@ def main():
     episode_count = torch.zeros((), device=dev)
     episode_totals = torch.zeros(3, device=dev)
     max_rings = torch.zeros((), device=dev)
-    effort = torch.empty(T, 2, device=dev)
+    metal = env.kernel if env.kernel and env.kernel.metal else None
+    if metal:
+        import metal_ppo
+        try:
+            metal_ppo.kernels()
+        except (OSError, RuntimeError) as exc:
+            print(f"Using PyTorch PPO because Metal PPO could not load: {exc}", flush=True)
+            metal = None
+    effort = torch.empty((T, N, 2) if metal else (T, 2), device=dev)
     effort_totals = torch.zeros(2, device=dev)
     effort_count = 0
     async_gpu = dev.type in ("cuda", "mps")
-    terminal_obs = truncated = None
+    terminal_obs = None
+    truncated = torch.empty(T, N, dtype=torch.bool, device=dev) if async_gpu else None
     lr = opt.param_groups[0]["lr"]
     best_rings = -1.0
     if ck is not None and (out / "best.pt").is_file():
@@ -232,19 +248,37 @@ def main():
                 pass
 
     last_it = start_it + args.iters - 1
+    # Average throughput over the entire logging interval, including previous
+    # checkpoint I/O. Only count real control steps, never substeps or PPO epochs.
+    interval_start = time.perf_counter()
+    interval_steps = 0
     for it in range(start_it, last_it + 1):
-        t0 = time.time()
+        interval_steps += T * N
         # No episode can time out before MAX_STEPS, even when resuming weights
         # (all environment states start fresh). Avoid redundant pre-reset observations.
         can_truncate = (it - start_it + 1) * T >= env.MAX_STEPS
         if async_gpu and can_truncate and terminal_obs is None:
             terminal_obs = torch.empty_like(buf["obs"])
-            truncated = torch.empty(T, N, dtype=torch.bool, device=dev)
         # ------------------------------------------------ rollout (all on GPU)
         with torch.no_grad():
             for t in range(T):
+                buf["obs"][t] = obs
+                if metal:
+                    a = buf["act"][t]
+                    buf["val"][t] = metal_ppo.sample(ac, obs, a, buf["logp"][t])
+                    values, flags = metal.simulate(env, a)
+                    # Only allocate the full time-limit buffer once an episode can reach MAX_STEPS.
+                    # Before then no thread writes to terminal_obs.
+                    metal.lib.finish_rollout_step(
+                        metal.state, metal.params, metal.counts, values, flags,
+                        torch.rand((34 if env.soaring else 8, N), **env.f), ep_ret, completed,
+                        effort, buf["rew"], buf["done"], obs,
+                        terminal_obs if can_truncate else buf["obs"], truncated, t, threads=N)
+                    continue
                 d, v = ac.dist(obs)
                 a = d.sample()
+                buf["act"][t] = a; buf["logp"][t] = d.log_prob(a).sum(-1)
+                buf["val"][t] = v
                 rew, _, trunc, info = env.step(a)
                 done = info["done"]
                 ep_ret += rew; ep_len += 1
@@ -253,8 +287,7 @@ def main():
                     truncated[t] = trunc
                 elif not async_gpu and trunc.any():
                     rew = rew + args.gamma * torch.where(trunc, ac.value(env.obs()), 0.0)
-                buf["obs"][t] = obs; buf["act"][t] = a; buf["logp"][t] = d.log_prob(a).sum(-1)
-                buf["val"][t] = v; buf["rew"][t] = rew; buf["done"][t] = done.float()
+                buf["rew"][t] = rew; buf["done"][t] = done.float()
                 completed[t] = torch.stack((ep_ret, ep_len, info["rings"]), dim=-1)
                 effort[t] = torch.stack((info["power"].sum(), info["energy"].sum()))
                 ep_ret.masked_fill_(done, 0)
@@ -265,15 +298,16 @@ def main():
             # Batch time-limit bootstrapping before GAE to sync once per GPU rollout.
             if async_gpu and can_truncate and truncated.any():
                 buf["rew"][truncated] += args.gamma * ac.value(terminal_obs[truncated])
-            completed.masked_fill_(~buf["done"].bool().unsqueeze(-1), 0)
+            if not metal:
+                completed.masked_fill_(~buf["done"].bool().unsqueeze(-1), 0)
             episode_totals += completed.sum(dim=(0, 1))
             episode_count += buf["done"].sum()
             max_rings = torch.maximum(max_rings, completed[..., 2].amax())
-            effort_totals += effort.sum(dim=0)
+            effort_totals += effort.view(-1, 2).sum(dim=0)
             effort_count += T * N
 
             adv = advantages(buf["rew"], buf["val"], buf["done"], last_val, args.gamma, args.lam,
-                             env.kernel.lib if env.kernel and env.kernel.metal else None)
+                             metal.lib if metal else None)
             ret = adv + buf["val"]
 
         # ------------------------------------------------ PPO update
@@ -285,22 +319,27 @@ def main():
         for _ in range(args.epochs):
             perm = torch.randperm(T * N, device=dev)
             for i in perm.split(args.mb_size):
-                d, v = ac.dist(b_obs[i])
-                logp = d.log_prob(b_act[i]).sum(-1)
-                ratio = (logp - b_logp[i]).exp()
-                A = b_adv[i]
-                pl = -torch.min(ratio * A, ratio.clamp(1 - args.clip, 1 + args.clip) * A).mean()
-                v_clip = b_val[i] + (v - b_val[i]).clamp(-args.clip, args.clip)
-                vl = torch.max((v - b_ret[i]) ** 2, (v_clip - b_ret[i]) ** 2).mean()
-                ent = d.entropy().sum(-1).mean()
-                loss = pl + 0.5 * vl - args.ent * ent
                 opt.zero_grad()
-                loss.backward()
+                if metal:
+                    metrics = metal_ppo.backward(ac, i, b_obs, b_act, b_logp, b_adv, b_ret, b_val,
+                                                 args.clip, args.ent)
+                else:
+                    d, v = ac.dist(b_obs[i])
+                    logp = d.log_prob(b_act[i]).sum(-1)
+                    ratio = (logp - b_logp[i]).exp()
+                    A = b_adv[i]
+                    pl = -torch.min(ratio * A, ratio.clamp(1 - args.clip, 1 + args.clip) * A).mean()
+                    v_clip = b_val[i] + (v - b_val[i]).clamp(-args.clip, args.clip)
+                    vl = torch.max((v - b_ret[i]) ** 2, (v_clip - b_ret[i]) ** 2).mean()
+                    ent = d.entropy().sum(-1).mean()
+                    loss = pl + 0.5 * vl - args.ent * ent
+                    loss.backward()
+                    with torch.no_grad():
+                        divergence = ((ratio - 1) - (logp - b_logp[i])).mean()
+                        metrics = torch.stack((divergence, loss))
                 nn.utils.clip_grad_norm_(ac.parameters(), 1.0)
                 opt.step()
-                with torch.no_grad():  # adaptive LR on KL
-                    divergence = ((ratio - 1) - (logp - b_logp[i])).mean()
-                    kl, objective = torch.stack((divergence, loss)).tolist()
+                kl, objective = metrics.tolist()
                 if not (math.isfinite(kl) and math.isfinite(objective)):
                     raise FloatingPointError(f"Non-finite PPO update at iteration {it}")
                 if kl > 0.02: lr = max(lr / 1.5, 1e-5)
@@ -319,10 +358,13 @@ def main():
                 torch.stack((episode_count, max_rings, ac.log_std.detach().exp().mean())),
                 episode_totals, effort_totals,
             )).tolist()
-            dt = time.time() - t0
+            now = time.perf_counter()
+            sps = interval_steps / (now - interval_start)
+            interval_steps = 0
+            interval_start = now
             if n:
                 mr = total_rings / n
-                print(f"it {it:5d} | sps {T*N/dt:8.0f} | ep_ret {total_ret/n:7.2f} | "
+                print(f"it {it:5d} | sps {sps:8.0f} | ep_ret {total_ret/n:7.2f} | "
                       f"ep_len {total_len/n:6.0f} | rings/ep {mr:5.2f} | max {max_ep_rings:3.0f} | "
                       f"ring_r {env.ring_radius:.2f} | std {std:.3f} | lr {lr:.1e} | "
                       f"power {power/effort_count:7.2f} W | energy {energy/effort_count:.2f}",

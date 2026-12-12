@@ -95,6 +95,13 @@ def parameters(e):
         e.DT,
         *e.START_SPEED,
         max(1.0, sum(e.START_SPEED) / 20),
+        float(e.soaring),
+        e.Z0,
+        e.THERMAL_TOP,
+        e.SINK,
+        e.WIND_MAX,
+        *e.THERMAL_W,
+        *e.THERMAL_R,
     ]
 
 
@@ -103,9 +110,9 @@ class Kernel:
         self.metal = torch.device(e.dev).type == "mps"
         self.lib = metal_library(e.v2) if self.metal else cpu_library()
         self.params = torch.tensor(parameters(e), **e.f)
-        if self.params.numel() != 78:
+        if self.params.numel() != 87 or e.N_THERMALS != 6:
             raise RuntimeError("unexpected bird parameter layout")
-        self.state = torch.zeros((e.n, 52), **e.f)
+        self.state = torch.zeros((e.n, 79), **e.f)
         self.counts = torch.empty((e.n, 3), dtype=torch.long, device=e.dev)
         # Expose the packed arrays as normal tensor views for reset and ring spawning.
         offset = 0
@@ -124,9 +131,14 @@ class Kernel:
             ("ring_pos", 3),
             ("ring_n", 3),
             ("prev_dist", 1),
+            ("wind_ref", 1),
+            ("wind_dir", 2),
+            ("therm", 24),
         ]:
             old = getattr(e, name)
-            view = self.state[:, offset] if width == 1 else self.state[:, offset : offset + old.shape[1]]
+            # Legacy massless birds use only four of the six joint velocity slots.
+            size = old.numel() // e.n
+            view = self.state[:, offset : offset + size].view_as(old)
             view.copy_(old)
             setattr(e, name, view)
             offset += width
@@ -139,7 +151,12 @@ class Kernel:
         if mask.shape != (e.n,) or mask.dtype != torch.bool or mask.device != self.state.device:
             raise ValueError("expected one boolean reset flag per bird")
         self.lib.reset_birds(
-            self.state, self.params, self.counts, mask.contiguous(), torch.rand((8, e.n), **e.f), threads=e.n
+            self.state,
+            self.params,
+            self.counts,
+            mask.contiguous(),
+            torch.rand((34 if e.soaring else 8, e.n), **e.f),
+            threads=e.n,
         )
 
     def obs(self, e):
@@ -150,7 +167,7 @@ class Kernel:
             self.lib.observations(self.state.data_ptr(), self.params.data_ptr(), output.data_ptr(), e.n, e.v2)
         return output
 
-    def step(self, e, action):
+    def simulate(self, e, action):
         if action.shape != (e.n, 9) or action.dtype != torch.float32 or action.device != self.state.device:
             raise ValueError("expected float32 actions shaped (birds, 9) on the simulation device")
         action = action.contiguous()
@@ -167,7 +184,7 @@ class Kernel:
                 e._ring_radius_tensor,
                 e.RING_TIMEOUT,
                 e.MAX_STEPS,
-                torch.rand((3, e.n), **e.f),
+                torch.rand((27 if e.soaring else 3, e.n), **e.f),
                 threads=e.n,
             )
         else:
@@ -184,7 +201,13 @@ class Kernel:
                 e.n,
                 e.v2,
             )
+        return values, flags
+
+    def step(self, e, action):
+        values, flags = self.simulate(e, action)
         term, trunc, passed, done = flags.unbind(1)
+        if not self.metal and e.soaring:
+            e._refresh_thermals()
         if not self.metal and passed.any():
             heading = torch.atan2(e.vel[:, 1], e.vel[:, 0])
             e.spawn_ring(passed, e.ring_pos.clone(), heading)

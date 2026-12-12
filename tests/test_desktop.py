@@ -35,6 +35,10 @@ class DesktopTest(unittest.TestCase):
             window = Window()
             try:
                 window.show()
+                window.preset.setCurrentIndex(3)
+                window.preset_changed(3)
+                self.assertEqual(window.envs.value(), 8192)
+                self.assertEqual(window.network.currentText(), "Shallow")
                 window.name.setText("smoke")
                 window.envs.setValue(2)
                 window.steps.setValue(8)
@@ -61,6 +65,8 @@ class DesktopTest(unittest.TestCase):
                 self.assertEqual(window.position, 10)
                 window.resume_button.click()
                 self.assertFalse(window.physics.isEnabled())
+                self.assertFalse(window.network.isEnabled())
+                self.assertEqual(window.network.currentText(), "Shallow")
                 self.assertEqual(window.resume_path.name, "latest.pt")
                 self.assertTrue(all(j.status == "done" for j in jobs.JOBS))
             finally:
