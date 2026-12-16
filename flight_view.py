@@ -27,17 +27,34 @@ def attitude(q):
     )
 
 
+def _place_wing(poly, scale, side, wrist_y, fold, cf, sf, r, shoulder, outer):
+    pts = np.asarray(poly, dtype=float) * scale
+    if outer and fold > 1e-4:
+        lx = pts[:, 0].copy()
+        dy = side * pts[:, 1] - wrist_y
+        pts[:, 0] = cf * lx - sf * dy
+        pts[:, 1] = side * (wrist_y + sf * lx + cf * dy)
+    return pts @ r.T + shoulder
+
+
 def bird_mesh(meta, j):
     """Faceted body and individual flight feathers in the bird's local frame."""
     k = meta["scale"]
     body, wing, tail = map(QColor, meta["colors"])
-    for side, offset in [(1, 0), (-1, 3)]:
+    has_fold = len(j) >= 11
+    half_span = meta["half_span"]
+    chord = meta["chord"]
+    wrist_y = half_span / 3.0
+    for side_idx, (side, offset) in enumerate([(1, 0), (-1, 3)]):
         flap, sweep, twist = j[offset : offset + 3]
+        fold = float(j[9 + side_idx]) if has_fold else 0.0
+        cf, sf = cos(fold), sin(fold)
         r = rotation(0, side * flap) @ rotation(2, side * sweep) @ rotation(1, -twist - meta["incidence"])
         shoulder = np.array(meta["shoulder"]) * [1, side, 1]
-        scale = np.array([meta["chord"], side * meta["half_span"], k])
+        scale = np.array([chord, side * half_span, k])
         for i in range(12):
             u, v = i / 12, (i + 1) / 12
+            outer = has_fold and i >= 4
             front = 0.55 - 0.45 * u**3
             back = -0.58 - 0.25 * u**4
             strip = [
@@ -47,14 +64,16 @@ def bird_mesh(meta, j):
                 [back - 0.04, u + 0.025, -0.018],
                 [back + 0.09, u, -0.012],
             ]
-            yield (strip * scale) @ r.T + shoulder, wing.darker(100 + i * 2 + i % 2 * 4)
+            yield _place_wing(strip, scale, side, wrist_y, fold, cf, sf, r, shoulder, outer), wing.darker(
+                100 + i * 2 + i % 2 * 4
+            )
             band = [
                 [front, u, 0],
                 [front - 0.08 * u * u, v, 0],
                 [front - 0.38, v, 0.01],
                 [front - 0.38, u, 0.01],
             ]
-            yield (band * scale) @ r.T + shoulder, wing.lighter(108)
+            yield _place_wing(band, scale, side, wrist_y, fold, cf, sf, r, shoulder, outer), wing.lighter(108)
     low, high = meta["tail_area"]
     width = (low + (high - low) * j[8]) / (0.24 * k) + 0.02 * k
     r = rotation(0, j[7]) @ rotation(1, -j[6])
@@ -219,9 +238,10 @@ class FlightView(QWidget):
         self.line(circle, "#ab9a531c", 7)
         self.line(circle, "#ffcb46", 5)
         self.line(circle, "#fff4a8", 1.5)
+        n_act = m.get("n_act", 11 if len(f) >= 20 else 9)
         if self.mode != "First person":
             faces = []
-            for patch, color in bird_mesh(m, f[7:16]):
+            for patch, color in bird_mesh(m, f[7 : 7 + n_act]):
                 xy, z = self.project(patch @ rot.T + pos)
                 if z.min() > 0.03:
                     faces.append((z.mean(), color, xy))
@@ -233,6 +253,7 @@ class FlightView(QWidget):
 
     def overlay(self):
         p, f, m = self.p, self.frame, self.meta
+        n_act = m.get("n_act", 11 if len(f) >= 20 else 9)
 
         def badge(x, y, label):
             width = p.fontMetrics().horizontalAdvance(label) + 24
@@ -243,7 +264,10 @@ class FlightView(QWidget):
             p.drawText(x + 12, y + 20, label)
             return width + 6
 
-        badge(16, 16, f"{m['species'].title()}    /    Iteration {m['iter']}    /    {self.passed} rings")
+        sp = m["species"].title()
+        if m.get("species") == "custom" and "mass" in m:
+            sp = f"Evolved ({m['mass']:.2f} kg · {2 * m['half_span']:.2f} m)"
+        badge(16, 16, f"{sp}    /    Iteration {m['iter']}    /    {self.passed} rings")
         distance = np.linalg.norm(self.ring["p"] - f[:3])
         y = self.height() - 46
         x = 16
@@ -261,10 +285,13 @@ class FlightView(QWidget):
                 "Tail tilt",
                 "Spread",
             ]
+            if n_act == 11:
+                labels += ["L fold", "R fold"]
             for i, label in enumerate(labels):
                 badge(self.width() - 150, 16 + 32 * i, f"{label}   {f[i + 7]:+.2f}")
         if m["physics"] != "massless":
-            badge(16, y - 36, f"{f[17]:.1f} W    /    Energy {f[16]:.0%}    /    Wind {self.wind[0]:.1f} m/s")
+            e_idx = 7 + n_act
+            badge(16, y - 36, f"{f[e_idx + 1]:.1f} W    /    Energy {f[e_idx]:.0%}    /    Wind {self.wind[0]:.1f} m/s")
 
     def paintEvent(self, event):
         self.p = QPainter(self)

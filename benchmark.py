@@ -17,9 +17,9 @@ def measure(args, native, rollout):
     env = BirdEnv(args.birds, args.device, physics=args.physics, native=native)
     if native and not env.kernel:
         raise RuntimeError("The native backend is unavailable on this device")
-    actor = ActorCritic(env.N_OBS, 9).to(args.device).eval()
+    actor = ActorCritic(env.N_OBS, env.N_ACT).to(args.device).eval()
     infer = flight_policy(env, actor)
-    action = torch.zeros(args.birds, 9, device=args.device)
+    action = torch.zeros(args.birds, env.N_ACT, device=args.device)
 
     def advance():
         if rollout:
@@ -49,7 +49,7 @@ def measure(args, native, rollout):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", choices=["cpu", "mps"], default="cpu")
-    parser.add_argument("--physics", choices=["massless", "wings-v2"], default="wings-v2")
+    parser.add_argument("--physics", choices=["massless", "wings-v2", "wings-v3"], default="wings-v2")
     parser.add_argument("--birds", type=int, default=1)
     parser.add_argument("--steps", type=int, default=50)
     parser.add_argument("--repeats", type=int, default=3)

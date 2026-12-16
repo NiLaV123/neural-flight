@@ -1,4 +1,4 @@
-"""Local run discovery and background training and recording jobs."""
+"""Local run discovery and background training, evolution, and recording jobs."""
 
 import ast
 import json
@@ -25,6 +25,7 @@ LOG_RE = re.compile(
     r"it\s+(\d+)\s*\|\s*sps\s+([\d.]+)\s*\|\s*ep_ret\s+(-?[\d.]+)\s*\|\s*ep_len\s+([\d.]+)\s*\|\s*"
     r"rings/ep\s+([\d.]+)\s*\|\s*max\s+([\d.]+)\s*\|\s*ring_r\s+([\d.]+)\s*\|\s*std\s+([\d.]+)\s*\|\s*lr\s+([\d.e+-]+)"
     r"(?:\s*\|\s*power\s+([\d.]+)(?:\s*W)?(?:\s*\|\s*energy\s+([\d.]+))?)?"
+    r"(?:\s*\|\s*wall\s+([\d.]+)s)?"
 )
 NAME_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$")  # no leading dot: ".." would escape runs/
 
@@ -40,23 +41,32 @@ def load_species():
 
 
 SPECIES = load_species()
+NAMED_SPECIES = [s for s in SPECIES if s != "generalist"]
 
 
 def run_config(d):
-    """Which bird a run trains. Runs from before species existed are the massless-wing hawk."""
+    """Which bird and training features a run uses."""
     try:
         cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         cfg = {}
     physics = cfg.get("physics") or ("wings-v1" if cfg.get("wing_dynamics", False) else "massless")
+    species = cfg.get("species", "hawk")
     return {
-        "species": cfg.get("species", "hawk"),
+        "species": species,
         "physics": physics,
         "network": cfg.get("network", "standard"),
         "wing_dynamics": physics != "massless",
         "energy_cost": cfg.get("energy_cost", 0.0),
         "energy_budget": cfg.get("energy_budget", False),
         "soaring": cfg.get("soaring", False),
+        "generalist": cfg.get("generalist", species == "generalist"),
+        "domain_rand": cfg.get("domain_rand", False),
+        "recurrent": cfg.get("recurrent", False),
+        "symmetry": cfg.get("symmetry", False),
+        "morph": cfg.get("morph"),
+        "evolved_objective": cfg.get("evolved_objective"),
+        "envs": cfg.get("envs", 8192),
     }
 
 
@@ -79,20 +89,32 @@ def log_path(run_dir):
     return p
 
 
-def parse_log(path):
+def parse_log(path, envs_hint=8192, steps_hint=32):
     pts = []
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return pts
+    est_wall = 0.0
+    prev_it = 0
     for line in text.splitlines():
         m = LOG_RE.search(line)
         if m:
-            it, sps, ret, ln, rings, mx, rr, std, lr, power, energy = m.groups()
+            it, sps, ret, ln, rings, mx, rr, std, lr, power, energy, wall = m.groups()
+            it_i = int(it)
+            sps_f = float(sps)
+            if wall is not None:
+                wall_f = float(wall)
+            else:
+                # Estimate elapsed seconds for older logs that predate wall-clock output.
+                di = max(1, it_i - prev_it) if pts else max(1, it_i + 1)
+                est_wall += (di * envs_hint * steps_hint) / max(1.0, sps_f)
+                wall_f = est_wall
+            prev_it = it_i
             pts.append(
                 {
-                    "it": int(it),
-                    "sps": float(sps),
+                    "it": it_i,
+                    "sps": sps_f,
                     "ret": float(ret),
                     "len": float(ln),
                     "rings": float(rings),
@@ -102,6 +124,7 @@ def parse_log(path):
                     "lr": float(lr),
                     "power": float(power) if power is not None else None,
                     "energy": float(energy) if energy is not None else None,
+                    "wall": wall_f,
                 }
             )
     return pts
@@ -211,7 +234,6 @@ def check_env():
     except Exception as e:  # noqa: BLE001
         ENV_INFO.update(status="missing", error=str(e))
     ENV_INFO["python"] = PY
-    # an NVIDIA GPU that PyTorch isn't using (CPU-only build, or too old for the card)
     if ENV_INFO.get("status") == "ok" and ENV_INFO.get("device") != "cuda" and shutil.which("nvidia-smi"):
         try:
             name = (
@@ -258,6 +280,8 @@ def start_training(body):
         if not re.fullmatch(r"\d+(\s*,\s*\d+)*", snaps):
             raise ValueError("snapshots should look like 0,10,50,100")
         cmd += ["--snapshots", snaps]
+    if body.get("symmetry"):
+        cmd += ["--symmetry"]
     if resume:
         cmd += ["--resume", str(resume.relative_to(ROOT))]
     else:
@@ -265,6 +289,8 @@ def start_training(body):
         if network not in ("standard", "compact", "shallow"):
             raise ValueError("bad network")
         cmd += ["--network", network]
+        if body.get("recurrent"):
+            cmd += ["--recurrent"]
         species = body.get("species", "hawk")
         if species not in SPECIES:
             raise ValueError(f"unknown species {species}")
@@ -273,7 +299,7 @@ def start_training(body):
         physics = body.get("physics", "wings-v2")
         if body.get("massless_wings"):
             physics = "massless"
-        if physics not in ("wings-v2", "wings-v1", "massless"):
+        if physics not in ("wings-v3", "wings-v2", "wings-v1", "massless"):
             raise ValueError("bad physics")
         cmd += ["--physics", physics]
         if physics != "massless" and str(body.get("energy_cost", "")).strip():
@@ -281,17 +307,19 @@ def start_training(body):
             if not math.isfinite(energy_cost) or energy_cost < 0:
                 raise ValueError("energy_cost must be nonnegative and finite")
             cmd += ["--energy-cost", str(energy_cost)]
-        if physics == "wings-v2":
+        if physics in ("wings-v2", "wings-v3"):
             if body.get("energy_budget"):
                 cmd += ["--energy-budget"]
             if body.get("soaring"):
                 cmd += ["--soaring"]
+        if body.get("domain_rand"):
+            cmd += ["--domain-rand"]
     if body.get("no_compile"):
         cmd += ["--no-compile"]
     with LOCK:
-        if any(j.kind == "train" and j.proc.poll() is None for j in JOBS):
+        if any(j.kind in ("train", "evolve") and j.proc.poll() is None for j in JOBS):
             raise ValueError(
-                "a training process is still active; wait for it to stop before starting another"
+                "a training or evolution process is still active; wait for it to stop before starting another"
             )
         if any(out.glob("*.pt")) and (resume is None or resume.parent != out.resolve()):
             raise ValueError(
@@ -301,6 +329,68 @@ def start_training(body):
         out.mkdir(parents=True, exist_ok=True)
         job = Job(
             "train", title, cmd, log_file=out / "train.log", meta={"run": out.relative_to(ROOT).as_posix()}
+        )
+        JOBS.append(job)
+    return job
+
+
+def start_evolution(body):
+    name = body.get("run", "").strip() or time.strftime("evolved_%Y%m%d_%H%M%S")
+    if not NAME_RE.fullmatch(name):
+        raise ValueError("run name may only use letters, numbers, '-', '_' and '.' (not at the start)")
+    out = RUNS_DIR / name
+    objective = body.get("objective", "agility")
+    if objective not in ("agility", "efficiency", "speed"):
+        raise ValueError("bad objective")
+    dev = body.get("device", "auto")
+    if dev not in ("auto", "mps", "cuda", "cpu"):
+        raise ValueError("bad device")
+    generations = max(1, min(500, int(body.get("generations", 12))))
+    pop = max(4, min(256, int(body.get("pop", 32))))
+    cmd = [
+        PY,
+        "evolve.py",
+        "--out",
+        str(out.relative_to(ROOT)),
+        "--objective",
+        objective,
+        "--generations",
+        str(generations),
+        "--pop",
+        str(pop),
+        "--device",
+        dev,
+    ]
+    ckpt = safe_ckpt(body["ckpt"]) if body.get("ckpt") else None
+    if ckpt:
+        cmd += ["--ckpt", str(ckpt.relative_to(ROOT))]
+    else:
+        physics = body.get("physics", "wings-v3")
+        if physics not in ("wings-v3", "wings-v2", "wings-v1", "massless"):
+            raise ValueError("bad physics")
+        network = body.get("network", "compact")
+        if network not in ("standard", "compact", "shallow"):
+            raise ValueError("bad network")
+        cmd += ["--physics", physics, "--network", network]
+        if physics in ("wings-v2", "wings-v3"):
+            if body.get("soaring"):
+                cmd += ["--soaring"]
+            if body.get("energy_budget"):
+                cmd += ["--energy-budget"]
+        if body.get("domain_rand"):
+            cmd += ["--domain-rand"]
+    with LOCK:
+        if any(j.kind in ("train", "evolve") and j.proc.poll() is None for j in JOBS):
+            raise ValueError("a training or evolution process is still active")
+        if any(out.glob("*.pt")):
+            raise ValueError(f"runs/{name} already has checkpoints; pick another name")
+        out.mkdir(parents=True, exist_ok=True)
+        job = Job(
+            "evolve",
+            f"Evolve runs/{name} ({objective})",
+            cmd,
+            log_file=out / "evolve.log",
+            meta={"run": out.relative_to(ROOT).as_posix()},
         )
         JOBS.append(job)
     return job
@@ -329,6 +419,9 @@ def start_replay(body):
         "--out",
         str(out.relative_to(ROOT)),
     ]
+    species = str(body.get("species", "")).strip()
+    if species and species in NAMED_SPECIES:
+        cmd += ["--species", species]
     with LOCK:
         job = Job("replay", f"Replay of {rel}", cmd, meta={"out": out.name})
         JOBS.append(job)

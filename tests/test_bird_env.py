@@ -60,7 +60,7 @@ class PhysicsAndFeaturesTest(unittest.TestCase):
             env = BirdEnv(2, "cpu", species="hawk", physics=physics)
             self.assertEqual(env.obs().shape, (2, BirdEnv.n_obs(physics)))
             for step in range(5):
-                act = torch.full((2, BirdEnv.N_ACT), 1.0 if step % 2 == 0 else -1.0)
+                act = torch.full((2, env.N_ACT), 1.0 if step % 2 == 0 else -1.0)
                 rew, term, trunc, info = env.step(act)
                 self.assertEqual(rew.shape, (2,))
                 self.assertTrue(torch.isfinite(env.obs()).all())

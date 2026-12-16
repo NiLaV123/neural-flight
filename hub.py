@@ -41,7 +41,7 @@ QPushButton#primary { background:#67dfc4; color:#092827; font-weight:600; border
 QPushButton#primary:hover {background:#94efd9}
 QPushButton:disabled, QComboBox:disabled, QLineEdit:disabled {color:#738596; background:#172330}
 QTabWidget::pane, QScrollArea {border:0}
-QTabBar::tab {padding:10px 19px; color:#a5b8c9; border-bottom:2px solid #253747}
+QTabBar::tab {padding:10px 13px; color:#a5b8c9; border-bottom:2px solid #253747}
 QTabBar::tab:selected {color:#75e3cd; border-color:#75e3cd}
 QSlider::groove:horizontal {height:4px; background:#304859}
 QSlider::sub-page:horizontal {background:#65dec4}
@@ -124,37 +124,58 @@ def recording(path):
 
 class Progress(QWidget):
     points = ()
+    compare_points = ()
+    x_mode = "it"
     metrics = (
         ("rings", "Rings / episode"),
         ("ret", "Return"),
-        ("ring_r", "Ring radius (m)"),
+        ("sps", "Steps / sec"),
         ("len", "Episode steps"),
     )
+
+    def _draw_series(self, p, series, x_key, key, x0, w, h, x_lo, x_hi, y_lo, y_hi, color):
+        if not series:
+            return
+        p.setPen(QPen(QColor(color), 2))
+        pts = [
+            QPointF(
+                x0 + 5 + (pt[x_key] - x_lo) * (w - 20) / max(1e-8, x_hi - x_lo),
+                h - 7 - (pt[key] - y_lo) * (h - 56) / max(1e-8, y_hi - y_lo),
+            )
+            for pt in series
+        ]
+        if len(pts) > 1:
+            p.drawPolyline(QPolygonF(pts))
+        p.drawEllipse(pts[-1], 2.2, 2.2)
 
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         w, h = self.width() / 4, self.height()
+        x_key = "wall" if self.x_mode == "wall" else "it"
+        all_pts = list(self.points) + list(self.compare_points)
+        x_vals = [pt[x_key] for pt in all_pts]
+        x_lo, x_hi = (min(x_vals), max(x_vals)) if x_vals else (0.0, 1.0)
         for i, (key, name) in enumerate(self.metrics):
             x = i * w
             p.setPen(QColor("#a5b8c9"))
-            p.drawText(QPointF(x + 4, 17), name)
-            values = [pt[key] for pt in self.points]
-            if not values:
+            p.drawText(QPointF(x + 4, 15), name)
+            vals1 = [pt[key] for pt in self.points]
+            vals2 = [pt[key] for pt in self.compare_points]
+            both = vals1 + vals2
+            if not both:
                 continue
-            lo, hi = min(values), max(values)
-            p.setPen(QColor("#edf7ff"))
-            p.drawText(QPointF(x + 4, 39), f"{values[-1]:,.2f}")
-            p.setPen(QPen(QColor("#68e1c6"), 2))
-            pts = [
-                QPointF(
-                    x + 5 + j * (w - 20) / max(1, len(values) - 1),
-                    h - 7 - (v - lo) * (h - 55) / max(1e-8, hi - lo),
-                )
-                for j, v in enumerate(values)
-            ]
-            p.drawPolyline(QPolygonF(pts))
-            p.drawEllipse(pts[-1], 2, 2)
+            lo, hi = min(both), max(both)
+            fmt = "{:,.0f}" if key in ("sps", "len") else "{:,.2f}"
+            if vals1:
+                p.setPen(QColor("#68e1c6"))
+                p.drawText(QPointF(x + 4, 34), fmt.format(vals1[-1]))
+            if vals2:
+                p.setPen(QColor("#ffb85c"))
+                offset = p.fontMetrics().horizontalAdvance(fmt.format(vals1[-1]) + "  ") if vals1 else 0
+                p.drawText(QPointF(x + 4 + offset, 34), fmt.format(vals2[-1]))
+            self._draw_series(p, self.compare_points, x_key, key, x, w, h, x_lo, x_hi, lo, hi, "#ffb85c")
+            self._draw_series(p, self.points, x_key, key, x, w, h, x_lo, x_hi, lo, hi, "#68e1c6")
         p.end()
 
 
@@ -167,7 +188,7 @@ class Window(QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Neural Flight")
-        self.resize(1190, 780)
+        self.resize(1210, 790)
         self.setStyleSheet(STYLE)
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 16, 22, 18)
@@ -179,10 +200,11 @@ class Window(QWidget):
         main.setSpacing(22)
         root.addLayout(main, 1)
         self.tabs = QTabWidget()
-        self.tabs.setFixedWidth(302)
+        self.tabs.setFixedWidth(316)
         main.addWidget(self.tabs)
         self.fly_panel()
         self.train_panel()
+        self.evolve_panel()
         self.jobs_panel()
         right = QVBoxLayout()
         right.setSpacing(10)
@@ -215,10 +237,17 @@ class Window(QWidget):
         right.addWidget(self.transport)
         self.stats = label("")
         self.stats.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.compare = combo()
+        self.compare.setFixedWidth(150)
+        self.compare.setToolTip("Overlay a second run (amber) on the progress charts")
+        self.compare.currentIndexChanged.connect(self.update_charts)
+        self.xaxis = combo(["Iterations", "Wall time"])
+        self.xaxis.setFixedWidth(104)
+        self.xaxis.currentIndexChanged.connect(self.update_charts)
         self.progress = Progress()
-        self.progress.setFixedHeight(100)
-        header = row(label("Training progress", "section"), self.stats)
-        header.setStretch(1, 1)
+        self.progress.setFixedHeight(104)
+        header = row(label("Training progress", "section"), self.compare, self.xaxis, self.stats)
+        header.setStretch(3, 1)
         right.addLayout(header)
         right.addWidget(self.progress)
         self.stop_view.setEnabled(False)
@@ -244,7 +273,7 @@ class Window(QWidget):
         scroll.setWidget(pane)
         self.tabs.addTab(scroll, name)
         layout = QVBoxLayout(pane)
-        layout.setContentsMargins(1, 16, 12, 4)
+        layout.setContentsMargins(1, 14, 12, 4)
         layout.setSpacing(10)
         return layout
 
@@ -254,10 +283,17 @@ class Window(QWidget):
         self.run.currentIndexChanged.connect(self.change_run)
         self.checkpoint = combo()
         self.config = label("")
+        self.fly_body_label = label("Fly generalist as", "section")
+        self.fly_body = combo(jobs.NAMED_SPECIES)
+        self.fly_body.setCurrentText("hawk")
+        self.fly_body_label.hide()
+        self.fly_body.hide()
         layout.addWidget(label("Training run", "section"))
         layout.addWidget(self.run)
         layout.addWidget(self.config)
         layout.addWidget(self.checkpoint)
+        layout.addWidget(self.fly_body_label)
+        layout.addWidget(self.fly_body)
         self.watch_button = button("Watch flight", self.watch, True)
         self.resume_button = button("Continue training", self.resume)
         self.stop_view = button("Stop", self.stop_viewing)
@@ -300,9 +336,19 @@ class Window(QWidget):
         self.network.setToolTip(
             "Compact has three smaller layers. Shallow has one layer and trains fastest. Both can change flight quality."
         )
-        self.physics = combo(["wings-v2", "wings-v1", "massless"])
+        self.physics = combo(["wings-v3", "wings-v2", "wings-v1", "massless"])
+        self.physics.setCurrentText("wings-v2")
+        self.physics.setToolTip(
+            "wings-v3 adds articulated wrist folding; wings-v2 is coupled shoulder+body; wings-v1 & massless are legacy."
+        )
         self.physics.currentTextChanged.connect(self.physics_changed)
         self.budget, self.soaring = QCheckBox("Energy budget"), QCheckBox("Soaring")
+        self.symmetry = QCheckBox("Left-right symmetry aug")
+        self.symmetry.setToolTip("Mirror observations & actions left-right during PPO for ~2x sample efficiency")
+        self.recurrent = QCheckBox("Recurrent policy (GRU)")
+        self.recurrent.setToolTip("Adds memory so the bird can infer wind/gusts and track missed rings")
+        self.domain_rand = QCheckBox("Domain rand (gusts)")
+        self.domain_rand.setToolTip("Adds turbulent wind gusts, air-density jitter, and L/R muscle variation")
         self.cost = QLineEdit("0")
         self.preset = combo(["Quick test", "Standard", "Long", "High throughput"])
         self.network.activated.connect(self.network_changed)
@@ -325,6 +371,9 @@ class Window(QWidget):
             ("Network", self.network),
             ("", self.budget),
             ("", self.soaring),
+            ("", self.symmetry),
+            ("", self.recurrent),
+            ("", self.domain_rand),
             ("Energy cost", self.cost),
             ("Preset", self.preset),
             ("Iterations", self.iterations),
@@ -342,6 +391,48 @@ class Window(QWidget):
         layout.insertWidget(1, self.train_button)
         layout.addStretch()
 
+    def evolve_panel(self):
+        layout = self.panel("Evolve")
+        layout.addWidget(label("Morphology evolution", "section"))
+        layout.addWidget(
+            label(
+                "Evolve custom mass, wingspan, chord, muscle strength & tail area "
+                "using a generalist policy or co-evolution from scratch."
+            )
+        )
+        self.evo_name = QLineEdit()
+        self.evo_name.setPlaceholderText("Automatic name")
+        self.evo_base = combo()
+        self.evo_obj = combo(["agility", "efficiency", "speed"])
+        self.evo_physics = combo(["wings-v3", "wings-v2"])
+        self.evo_net = combo(["Compact", "Shallow", "Standard"])
+        self.evo_gens = number(12, 500)
+        self.evo_pop = number(32, 256)
+        self.evo_soar = QCheckBox("Soaring")
+        self.evo_budget = QCheckBox("Energy budget")
+        self.evo_gusts = QCheckBox("Domain rand (gusts)")
+        self.evo_dev = combo(["auto", "cpu", "mps", "cuda"])
+        form = QFormLayout()
+        form.setVerticalSpacing(7)
+        for title, widget in [
+            ("Run name", self.evo_name),
+            ("Base policy", self.evo_base),
+            ("Objective", self.evo_obj),
+            ("Physics", self.evo_physics),
+            ("Network", self.evo_net),
+            ("Generations", self.evo_gens),
+            ("Population", self.evo_pop),
+            ("", self.evo_soar),
+            ("", self.evo_budget),
+            ("", self.evo_gusts),
+            ("Device", self.evo_dev),
+        ]:
+            form.addRow(title, widget)
+        self.evo_button = button("Evolve bird", self.evolve, True)
+        layout.addWidget(self.evo_button)
+        layout.addLayout(form)
+        layout.addStretch()
+
     def jobs_panel(self):
         layout = self.panel("Jobs")
         self.job_list = combo()
@@ -357,7 +448,7 @@ class Window(QWidget):
         index = self.job_list.currentData()
         job = jobs.JOBS[index] if index is not None else None
         self.stop_button.setEnabled(bool(job and job.status == "running"))
-        text = "\n".join(job.lines.copy()) if job else "Training and recording output will appear here."
+        text = "\n".join(job.lines.copy()) if job else "Training, evolution, and recording output will appear here."
         if text != self.log.toPlainText():
             self.log.setPlainText(text)
             self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
@@ -366,24 +457,52 @@ class Window(QWidget):
         jobs.JOBS[self.job_list.currentData()].stop()
         self.refresh()
 
+    def _run_points(self, path):
+        if not path:
+            return []
+        cfg = jobs.run_config(path)
+        return jobs.parse_log(jobs.log_path(path), envs_hint=cfg.get("envs", 8192))
+
+    def update_charts(self):
+        path = self.run.currentData()
+        cmp_path = self.compare.currentData()
+        pts = self._run_points(path)
+        cmp_pts = self._run_points(cmp_path) if cmp_path and cmp_path != path else []
+        self.progress.points = pts
+        self.progress.compare_points = cmp_pts
+        self.progress.x_mode = "wall" if self.xaxis.currentIndex() == 1 else "it"
+        self.progress.update()
+        name = path.name if path else "New run"
+        if pts:
+            extra = f"   vs   {cmp_path.name} ({cmp_pts[-1]['rings']:.2f} r)" if cmp_pts else ""
+            self.stats.setText(f"{name}  ·  it {pts[-1]['it']}  ·  {pts[-1]['sps']:,.0f} sps{extra}")
+        else:
+            self.stats.setText(f"{name}  ·  Waiting for episode data")
+
     def change_run(self):
         path = self.run.currentData()
+        is_gen_multi = False
         if path:
             cfg = jobs.run_config(path)
-            self.config.setText(f"{cfg['species'].title()}   ·   {cfg['physics']}")
+            tags = [cfg["species"].title(), cfg["physics"]]
+            if cfg.get("morph"):
+                m = cfg["morph"]
+                tags[0] = f"Evolved ({m['mass']:.2f}kg · {2 * m['half_span']:.2f}m)"
+            if cfg.get("recurrent"):
+                tags.append("GRU")
+            if cfg.get("symmetry"):
+                tags.append("Sym")
+            if cfg.get("domain_rand"):
+                tags.append("Gusts")
+            self.config.setText("   ·   ".join(tags))
+            is_gen_multi = bool(cfg.get("generalist") and not cfg.get("morph"))
+        self.fly_body_label.setVisible(is_gen_multi)
+        self.fly_body.setVisible(is_gen_multi)
         files = sorted(path.glob("*.pt"), key=jobs.ckpt_sort_key, reverse=True) if path else []
         replace_items(self.checkpoint, [(f.name, f) for f in files])
         for b in (self.watch_button, self.resume_button, self.record_button):
             b.setEnabled(bool(files))
-        pts = jobs.parse_log(jobs.log_path(path)) if path else []
-        self.progress.points = pts
-        self.progress.update()
-        name = path.name if path else "New run"
-        self.stats.setText(
-            f"{name}    /    Iteration {pts[-1]['it']}    /    {pts[-1]['sps']:,.0f} steps/s"
-            if pts
-            else f"{name}    /    Waiting for episode data"
-        )
+        self.update_charts()
 
     def refresh(self):
         info = jobs.ENV_INFO
@@ -393,13 +512,24 @@ class Window(QWidget):
             )
         elif "error" in info:
             self.device.setText(info["error"])
-        replace_items(
-            self.run,
-            [
-                (path.name if name != "checkpoints" else "Original · checkpoints", path)
-                for name, path in jobs.run_dirs()
-            ],
-        )
+        dirs = jobs.run_dirs()
+        run_items = [
+            (path.name if name != "checkpoints" else "Original · checkpoints", path)
+            for name, path in dirs
+        ]
+        replace_items(self.run, run_items)
+        replace_items(self.compare, [("Compare: None", None)] + [(f"vs {n}", p) for n, p in run_items])
+        # Populate generalist checkpoints for morphology evolution
+        gen_ckpts = [("Co-evolve from scratch", None)]
+        for name, path in dirs:
+            cfg = jobs.run_config(path)
+            if cfg.get("generalist"):
+                best = path / "best.pt"
+                latest = path / "latest.pt"
+                ck = best if best.is_file() else (latest if latest.is_file() else None)
+                if ck is not None:
+                    gen_ckpts.append((f"{path.name}/{ck.name}", ck))
+        replace_items(self.evo_base, gen_ckpts)
         self.change_run()
         paths = sorted(
             [
@@ -418,22 +548,29 @@ class Window(QWidget):
             [(f"{job.status} · {job.title}", i) for i, job in reversed(list(enumerate(jobs.JOBS)))],
         )
         self.output()
-        self.train_button.setEnabled(not any(j.kind == "train" and j.proc.poll() is None for j in jobs.JOBS))
+        busy = any(j.kind in ("train", "evolve") and j.proc.poll() is None for j in jobs.JOBS)
+        self.train_button.setEnabled(not busy)
+        self.evo_button.setEnabled(not busy)
         for job in jobs.JOBS:
             if job.status != "running" and not job.meta.get("reported"):
                 job.meta["reported"] = True
                 self.status.setText(f"{job.title} · {job.status}")
                 if job.status == "failed":
-                    self.tabs.setCurrentIndex(2)
+                    self.tabs.setCurrentIndex(3)
                     self.job_list.setCurrentIndex(self.job_list.findData(jobs.JOBS.index(job)))
                 if (
                     job.kind == "train"
                     and job.status in ("stopped", "failed")
                     and self.process
                     and not (jobs.ROOT / job.meta["run"] / "latest.pt").exists()
-                    and self.process.arguments()[-1] == str(jobs.ROOT / job.meta["run"] / "latest.pt")
+                    and str(jobs.ROOT / job.meta["run"] / "latest.pt") in self.process.arguments()
                 ):
                     self.stop_viewing()
+                if job.kind == "evolve" and job.status == "done" and not self.closing:
+                    path = jobs.ROOT / job.meta["run"]
+                    self.run.setCurrentIndex(item_index(self.run, path))
+                    if (path / "best.pt").is_file():
+                        self.live(path / "best.pt")
                 if job.kind == "replay" and job.status == "done" and not self.closing:
                     path = jobs.REPLAY_DIR / job.meta["out"]
                     self.saved.setCurrentIndex(item_index(self.saved, path))
@@ -458,12 +595,16 @@ class Window(QWidget):
         self.origin.setText(f"Continue from {self.resume_path.relative_to(jobs.ROOT)}")
         self.fresh.show()
         cfg = jobs.run_config(self.resume_path.parent)
-        self.species.setCurrentText(cfg["species"])
+        if cfg["species"] in jobs.SPECIES:
+            self.species.setCurrentText(cfg["species"])
         self.physics.setCurrentText(cfg["physics"])
         self.network.setCurrentText(cfg["network"].title())
         self.network_changed()
         self.budget.setChecked(cfg["energy_budget"])
         self.soaring.setChecked(cfg["soaring"])
+        self.symmetry.setChecked(cfg.get("symmetry", False))
+        self.recurrent.setChecked(cfg.get("recurrent", False))
+        self.domain_rand.setChecked(cfg.get("domain_rand", False))
         self.cost.setText(str(cfg["energy_cost"]))
         self.name.clear()
         self.physics_changed()
@@ -471,12 +612,13 @@ class Window(QWidget):
 
     def physics_changed(self):
         fresh = self.resume_path is None
+        phys = self.physics.currentText()
         self.preset.model().item(3).setEnabled(fresh or self.network.currentText() == "Shallow")
-        for widget in (self.physics, self.species, self.network):
+        for widget in (self.physics, self.species, self.network, self.recurrent, self.domain_rand):
             widget.setEnabled(fresh)
         for widget in (self.budget, self.soaring):
-            widget.setEnabled(fresh and self.physics.currentIndex() == 0)
-        self.cost.setEnabled(fresh and self.physics.currentIndex() != 2)
+            widget.setEnabled(fresh and phys in ("wings-v2", "wings-v3"))
+        self.cost.setEnabled(fresh and phys != "massless")
 
     def network_changed(self):
         if self.preset.currentIndex() == 3 and self.network.currentText() != "Shallow":
@@ -499,6 +641,9 @@ class Window(QWidget):
                     "network": self.network.currentText().lower(),
                     "energy_budget": self.budget.isChecked(),
                     "soaring": self.soaring.isChecked(),
+                    "symmetry": self.symmetry.isChecked(),
+                    "recurrent": self.recurrent.isChecked(),
+                    "domain_rand": self.domain_rand.isChecked(),
                     "energy_cost": self.cost.text(),
                     "iters": self.iterations.value(),
                     "envs": self.envs.value(),
@@ -516,21 +661,47 @@ class Window(QWidget):
         path = jobs.ROOT / job.meta["run"]
         self.run.setCurrentIndex(item_index(self.run, path))
         self.job_list.setCurrentIndex(0)
-        self.tabs.setCurrentIndex(2)
+        self.tabs.setCurrentIndex(3)
         self.status.setText(job.title)
         if self.follow.isChecked():
             self.live(path / "latest.pt")
 
-    def record(self):
+    def evolve(self):
         try:
-            jobs.start_replay(
+            job = jobs.start_evolution(
                 {
-                    "ckpt": self.checkpoint.currentData(),
-                    "birds": self.count.value(),
-                    "seconds": self.seconds.value(),
-                    "seed": self.seed.value(),
+                    "run": self.evo_name.text(),
+                    "ckpt": self.evo_base.currentData(),
+                    "objective": self.evo_obj.currentText(),
+                    "physics": self.evo_physics.currentText(),
+                    "network": self.evo_net.currentText().lower(),
+                    "generations": self.evo_gens.value(),
+                    "pop": self.evo_pop.value(),
+                    "soaring": self.evo_soar.isChecked(),
+                    "energy_budget": self.evo_budget.isChecked(),
+                    "domain_rand": self.evo_gusts.isChecked(),
+                    "device": self.evo_dev.currentText(),
                 }
             )
+        except (ValueError, OSError) as exc:
+            self.status.setText(str(exc))
+            return
+        self.refresh()
+        self.job_list.setCurrentIndex(0)
+        self.tabs.setCurrentIndex(3)
+        self.status.setText(job.title)
+
+    def record(self):
+        try:
+            payload = {
+                "ckpt": self.checkpoint.currentData(),
+                "birds": self.count.value(),
+                "seconds": self.seconds.value(),
+                "seed": self.seed.value(),
+            }
+            if self.fly_body.isVisible():
+                payload["species"] = self.fly_body.currentText()
+            jobs.start_replay(payload)
         except (ValueError, OSError) as exc:
             self.status.setText(str(exc))
             return
@@ -553,9 +724,10 @@ class Window(QWidget):
             proc.deleteLater()
 
     def watch(self):
-        self.live(self.checkpoint.currentData())
+        body = self.fly_body.currentText() if self.fly_body.isVisible() else None
+        self.live(self.checkpoint.currentData(), species=body)
 
-    def live(self, path):
+    def live(self, path, species=None):
         self.stop_live()
         self.playing = False
         self.replay = None
@@ -569,7 +741,10 @@ class Window(QWidget):
         proc.setWorkingDirectory(str(jobs.ROOT))
         proc.readyReadStandardOutput.connect(lambda: self.read_live(proc))
         proc.finished.connect(lambda: self.live_ended(proc))
-        proc.start(sys.executable, ["live.py", "--ckpt", str(path)])
+        args = ["live.py", "--ckpt", str(path)]
+        if species:
+            args += ["--species", species]
+        proc.start(sys.executable, args)
 
     def live_ended(self, proc):
         if self.process is proc:

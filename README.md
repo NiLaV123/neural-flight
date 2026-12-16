@@ -2,11 +2,12 @@
 
 A neural network that learns to fly a bird-like creature through rings. The bird is controlled one surface at a time (each wing's flap, sweep and twist, plus the tail's pitch, tilt and spread), and its flight is physically simulated: rigid-body momentum and rotation, with lift and drag on every wing segment. There is no scripted thrust; the bird has to discover flapping to stay up.
 
-- `bird_env.py`: batched simulator with native CPU, Metal and PyTorch backends
-- `train.py`: PPO training
-- `hub.py`: single-window desktop app using PySide6
-- `flight_view.py`: native 3D flight display
-- `jobs.py`: checkpoint discovery, training and recording jobs
+- `bird_env.py`: batched simulator with native CPU, Metal, CUDA and PyTorch backends
+- `train.py`: PPO training (with symmetry augmentation, GRU policies, and domain randomization)
+- `evolve.py`: parallel bird morphology evolution & co-evolution
+- `hub.py`: single-window desktop app using PySide6 (with multi-run comparison charts and Evolve tab)
+- `flight_view.py`: native 3D flight display (with articulated wrist folding)
+- `jobs.py`: checkpoint discovery, training, evolution and recording jobs
 - `live.py` and `replay.py`: live simulation and recording
 
 ## Quick start
@@ -73,10 +74,16 @@ Each species gets its own size, inertia, wing and tail area, muscle strength, la
 - **Rigid body:** each bird (0.8 kg for the hawk) with gravity, momentum, an inertia tensor and Euler's rotation equations, integrated at 200 Hz.
 - **Blade-element aerodynamics:** each wing is split into 3 segments, plus one surface for the tail. The airflow each segment feels includes the bird's motion, its rotation, and the segment's own motion from the joints, so a downstroke really pushes air. Lift and drag come from the angle of attack, with a stall model.
 - **Wing physics** (`--physics`):
+  - `wings-v3`: articulated folding wings. Adds left/right wrist fold joints (11 controls) so birds can tuck their outer wings on the upstroke or during high-speed dives, dynamically reducing wing area and moment of inertia inside the coupled 12-DOF solver.
   - `wings-v2` (default): full wing dynamics. Each wing has mass (7% of the bird) spread along its span and chord. Flap, sweep and twist are all driven by torque-limited muscles, against the wing's inertia, its aerodynamic load and its weight. Lift acts just behind the twist axis, so the air pushes on the twist too. The body and wings are solved together each physics step as one 12-degree-of-freedom system: body translation and rotation plus six wing joints. That covers recoil, the time-varying inertia tensor, and centrifugal, Coriolis and gyroscopic coupling. When a wing hits its joint stop, the body takes up the wing's momentum. Muscle work is reported as flapping power.
   - `wings-v1`: the earlier, simpler model. Flap and sweep have mass and momentum, and twist is a servo.
   - `massless`: the original model, with ideal servo joints and massless wings. The checkpoints in `checkpoints/` and `runs/fresh/` use it.
   - Every checkpoint remembers its physics and keeps working with it.
+- **Generalist policies & morphology evolution**: Train with `--species generalist` to learn one morphology-conditioned policy across all five species and randomized wing shapes, then fly it on any species (`live.py --species albatross`) or evolve optimal custom birds (`evolve.py --ckpt runs/generalist/best.pt --objective efficiency`) for agility, efficiency, or speed.
+- **Smarter learning**:
+  - `--symmetry`: exact left-right sagittal mirror augmentation during PPO updates (~2× effective sample diversity and symmetric flight).
+  - `--recurrent`: GRU recurrent policy for inferring wind/gusts and remembering flight context.
+  - `--domain-rand`: turbulent Ornstein-Uhlenbeck wind gusts plus per-episode air density and left/right muscle perturbations.
 - **Energy budget** (`--energy-budget`): the bird starts with a reserve of 2,500 J per kg. Muscle work and a resting metabolism drain it, and each ring passed restores 20%. When the reserve runs out, the muscles drop to 10% strength, so the bird has to glide.
 - **Soaring** (`--soaring`): adds wind and rising air. Each episode gets a random wind of up to 7 m/s at 10 m height, with a realistic boundary-layer profile that is stronger higher up. Rising thermals form and dissipate around the bird, and the air sinks gently between them. The bird feels the wind, and its observations include the nearest thermal. Combine soaring with the energy budget to reward birds that gain height in thermals instead of flapping.
 - **Task:** fly through a ring (crossing its plane inside the radius, from the correct side). A new ring then appears 18–35 m ahead at a random angle and height.
